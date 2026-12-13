@@ -1,6 +1,7 @@
 #include <sgl_kernel/tensor.h>
 #include <sgl_kernel/utils.h>
 
+#include <sgl_kernel/quantization/fp8.cuh>
 #include <sgl_kernel/runtime.cuh>
 #include <sgl_kernel/type.cuh>
 #include <sgl_kernel/utils.cuh>
@@ -97,7 +98,7 @@ __device__ __forceinline__ void side_column(
   }
 }
 
-template <uint32_t kMaxM, uint32_t kRowTiles, uint32_t kKSplit, uint32_t kUnroll>
+template <uint32_t kMaxM, uint32_t kRowTiles, uint32_t kKSplit, uint32_t kUnroll, bool kFusedQuant = false>
 __global__ void __launch_bounds__(32 * kRowTiles * kKSplit) hopper_fp8_block_gemv_kernel(
     bf16_t* __restrict__ out,
     const bf16_t* __restrict__ x,
@@ -111,17 +112,20 @@ __global__ void __launch_bounds__(32 * kRowTiles * kKSplit) hopper_fp8_block_gem
     const uint32_t N,
     const uint32_t K,
     const uint32_t side_n,
-    const uint32_t num_main_blocks) {
+    const uint32_t num_main_blocks,
+    const bool scale_ue8m0 = false) {
   constexpr uint32_t kWarps = kRowTiles * kKSplit;
   constexpr uint32_t kThreads = 32 * kWarps;
   constexpr uint32_t kMGroups = kMaxM / 8;  // n8 MMA column groups
   extern __shared__ __align__(16) uint8_t smem_raw[];
-  if (blockIdx.x >= num_main_blocks) {
-    // Side blocks never touch the slab; reuse the front of the dynamic buffer
-    // for their tiny cross-warp reduction.
-    side_column<kMaxM, kThreads>(
-        side_out, x, side_w, reinterpret_cast<float*>(smem_raw), M, K, side_n, blockIdx.x - num_main_blocks);
-    return;
+  if constexpr (!kFusedQuant) {
+    if (blockIdx.x >= num_main_blocks) {
+      // Side blocks never touch the slab; reuse the front of the dynamic buffer
+      // for their tiny cross-warp reduction.
+      side_column<kMaxM, kThreads>(
+          side_out, x, side_w, reinterpret_cast<float*>(smem_raw), M, K, side_n, blockIdx.x - num_main_blocks);
+      return;
+    }
   }
   const uint32_t nkb = K / kFp8BlockK;
   // Row stride K + 16: lanes (g, t) of a quarter-warp read 16-byte slots at
@@ -162,20 +166,91 @@ __global__ void __launch_bounds__(32 * kRowTiles * kKSplit) hopper_fp8_block_gem
     }
   };
   // Issue the first weight loads before staging so the DRAM latency overlaps
-  // the shared-memory fill.
+  // the shared-memory fill (and fused BF16->FP8 quantization when enabled).
   load(buf_a, kb_begin);
 
-  for (uint32_t i = tid * 16; i < kMaxM * K; i += kThreads * 16) {
-    const uint32_t m = i / K;
-    const uint32_t kk = i - m * K;
-    uint4 v = make_uint4(0u, 0u, 0u, 0u);
-    if (m < M) {
-      v = *reinterpret_cast<const uint4*>(xq + i);
+  if constexpr (kFusedQuant) {
+    // Cooperative per-token 1x128 BF16 -> FP8 E4M3 quantization directly into
+    // smem (sx, sxs), matching sglang_per_token_group_quant_fp8 (eps = 1e-10f,
+    // fp8_max = 448.0f, optional UE8M0 power-of-two scale rounding).
+    // 16 threads per 128-element group (2 subwarps/warp): each lane loads 8
+    // BF16 elements (16B uint4), reduces absmax in BF16x2 across its 16-lane
+    // subwarp, quantizes to 8 FP8 bytes (uint2), and writes directly to sx/sxs.
+    constexpr uint32_t kSubwarps = kThreads / 16;
+    const uint32_t subwarp_id = tid >> 4;
+    const uint32_t lane16 = tid & 15u;
+    const unsigned subwarp_mask = (lane < 16u) ? 0x0000ffffu : 0xffff0000u;
+    const uint32_t total_groups = M * nkb;
+    for (uint32_t g_idx = subwarp_id; g_idx < total_groups; g_idx += kSubwarps) {
+      const uint32_t m = g_idx / nkb;
+      const uint32_t kb = g_idx - m * nkb;
+      const uint4 xv = __ldg(reinterpret_cast<const uint4*>(
+          x + static_cast<size_t>(m) * K + static_cast<size_t>(kb) * kFp8BlockK + lane16 * 8));
+      const bf16x2_t* x2 = reinterpret_cast<const bf16x2_t*>(&xv);
+
+      bf16x2_t amax2 = __habs2(x2[0]);
+      amax2 = __hmax2(amax2, __habs2(x2[1]));
+      amax2 = __hmax2(amax2, __habs2(x2[2]));
+      amax2 = __hmax2(amax2, __habs2(x2[3]));
+#pragma unroll
+      for (uint32_t off = 8; off >= 1; off >>= 1) {
+        amax2 = __hmax2(amax2, __shfl_xor_sync(subwarp_mask, amax2, off, 16));
+      }
+      const float2 amax_f2 = __bfloat1622float2(amax2);
+      const float amax = fmaxf(fmaxf(amax_f2.x, amax_f2.y), 1e-10f);
+
+      constexpr float kFp8Max = 448.0f;
+      constexpr float kFp8MaxInv = 1.0f / kFp8Max;
+      const float raw_scale = amax * kFp8MaxInv;
+      float scale_inv;
+      float quant_scale;
+      if (scale_ue8m0) {
+        const int32_t exp = device::fp8::cast_to_ue8m0(raw_scale);
+        scale_inv = __uint_as_float(static_cast<uint32_t>(exp) << 23);
+        quant_scale = device::fp8::inv_scale_ue8m0(exp);
+      } else {
+        scale_inv = raw_scale;
+        quant_scale = __fdividef(kFp8Max, amax);
+      }
+
+      uint16_t q16[4];
+#pragma unroll
+      for (uint32_t i = 0; i < 4; ++i) {
+        const float2 f = __bfloat1622float2(x2[i]);
+        const float2 scaled = make_float2(f.x * quant_scale, f.y * quant_scale);
+        q16[i] = fp8x2_e4m3_t{scaled}.__x;
+      }
+      const uint2 packed = make_uint2(
+          static_cast<uint32_t>(q16[0]) | (static_cast<uint32_t>(q16[1]) << 16),
+          static_cast<uint32_t>(q16[2]) | (static_cast<uint32_t>(q16[3]) << 16));
+      *reinterpret_cast<uint2*>(
+          sx + static_cast<size_t>(m) * sx_stride + static_cast<size_t>(kb) * kFp8BlockK + lane16 * 8) = packed;
+      if (lane16 == 0) {
+        sxs[static_cast<size_t>(m) * nkb + kb] = scale_inv;
+      }
     }
-    *reinterpret_cast<uint4*>(sx + static_cast<size_t>(m) * sx_stride + kk) = v;
-  }
-  for (uint32_t i = tid; i < kMaxM * nkb; i += kThreads) {
-    sxs[i] = (i / nkb < M) ? xs[i] : 0.0f;
+    // Zero padded token rows [M, kMaxM) so MMA tiles never read uninitialized SMEM.
+    for (uint32_t i = M * K + tid * 16; i < kMaxM * K; i += kThreads * 16) {
+      const uint32_t m = i / K;
+      const uint32_t kk = i - m * K;
+      *reinterpret_cast<uint4*>(sx + static_cast<size_t>(m) * sx_stride + kk) = make_uint4(0u, 0u, 0u, 0u);
+    }
+    for (uint32_t i = M * nkb + tid; i < kMaxM * nkb; i += kThreads) {
+      sxs[i] = 0.0f;
+    }
+  } else {
+    for (uint32_t i = tid * 16; i < kMaxM * K; i += kThreads * 16) {
+      const uint32_t m = i / K;
+      const uint32_t kk = i - m * K;
+      uint4 v = make_uint4(0u, 0u, 0u, 0u);
+      if (m < M) {
+        v = *reinterpret_cast<const uint4*>(xq + i);
+      }
+      *reinterpret_cast<uint4*>(sx + static_cast<size_t>(m) * sx_stride + kk) = v;
+    }
+    for (uint32_t i = tid; i < kMaxM * nkb; i += kThreads) {
+      sxs[i] = (i / nkb < M) ? xs[i] : 0.0f;
+    }
   }
   __syncthreads();
 
@@ -364,7 +439,7 @@ struct HopperFp8BlockGemvKernel {
 
     const size_t smem_bytes = static_cast<size_t>(kMaxM) * (k + 16) + static_cast<size_t>(kMaxM) * nkb * sizeof(float) +
                               static_cast<size_t>(kKSplit) * kRowTiles * 32 * (kMaxM / 2) * sizeof(float);
-    auto* kernel = hopper_fp8_block_gemv_kernel<kMaxM, kRowTiles, kKSplit, kUnroll>;
+    auto* kernel = hopper_fp8_block_gemv_kernel<kMaxM, kRowTiles, kKSplit, kUnroll, /*kFusedQuant=*/false>;
     static size_t s_smem_opt_in = 48 * 1024;
     if (smem_bytes > s_smem_opt_in) {
       runtime::set_max_dynamic_smem(kernel, smem_bytes);
@@ -387,7 +462,86 @@ struct HopperFp8BlockGemvKernel {
         n,
         k,
         side_n,
-        num_main_blocks);
+        num_main_blocks,
+        false);
+  }
+
+  // Fused BF16-input variant: quantizes x[M, K] (bf16) into 1x128 FP8 E4M3 +
+  // FP32 scales directly inside the smem staging pass, eliminating the
+  // separate sglang_per_token_group_quant_fp8 launch and global round-trip.
+  static void run_bf16_impl(
+      const tvm::ffi::TensorView x,
+      const tvm::ffi::TensorView wq,
+      const tvm::ffi::TensorView ws,
+      const tvm::ffi::TensorView out,
+      const bool scale_ue8m0) {
+    using namespace host;
+
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+    auto M = SymbolicSize{"M"};
+    auto N = SymbolicSize{"N"};
+    auto K = SymbolicSize{"K"};
+    auto KB = SymbolicSize{"K/128"};
+    auto NB = SymbolicSize{"ceil(N/128)"};
+    TensorMatcher({M, K})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(x);
+    TensorMatcher({N, K})  //
+        .with_dtype<fp8_e4m3_t>()
+        .with_device(device)
+        .ensure_alignment(16)
+        .verify(wq);
+    TensorMatcher({NB, KB})  //
+        .with_dtype<fp32_t>()
+        .with_device(device)
+        .verify(ws);
+    TensorMatcher({M, N})  //
+        .with_dtype<bf16_t>()
+        .with_device(device)
+        .verify(out);
+
+    const auto m = static_cast<uint32_t>(M.unwrap());
+    const auto n = static_cast<uint32_t>(N.unwrap());
+    const auto k = static_cast<uint32_t>(K.unwrap());
+    CHECK_HOST(m >= 1 && m <= kMaxM) << "M must be in [1, " << kMaxM << "], got " << m;
+    CHECK_HOST(k % kFp8BlockK == 0) << "K must be a multiple of 128, got " << k;
+    const uint32_t nkb = k / kFp8BlockK;
+    CHECK_HOST(nkb % (kKSplit * kUnroll) == 0)
+        << "K/128 must be a multiple of " << kKSplit * kUnroll << ", got " << nkb;
+    CHECK_HOST(static_cast<uint32_t>(KB.unwrap()) == nkb) << "weight scale must have K/128 columns";
+    CHECK_HOST(static_cast<uint32_t>(NB.unwrap()) == (n + kFp8BlockK - 1) / kFp8BlockK)
+        << "weight scale must have ceil(N/128) rows";
+
+    const size_t smem_bytes = static_cast<size_t>(kMaxM) * (k + 16) + static_cast<size_t>(kMaxM) * nkb * sizeof(float) +
+                              static_cast<size_t>(kKSplit) * kRowTiles * 32 * (kMaxM / 2) * sizeof(float);
+    auto* kernel = hopper_fp8_block_gemv_kernel<kMaxM, kRowTiles, kKSplit, kUnroll, /*kFusedQuant=*/true>;
+    static size_t s_smem_opt_in = 48 * 1024;
+    if (smem_bytes > s_smem_opt_in) {
+      runtime::set_max_dynamic_smem(kernel, smem_bytes);
+      s_smem_opt_in = smem_bytes;
+    }
+
+    constexpr uint32_t kRowsPerBlock = 16 * kRowTiles;
+    const uint32_t num_main_blocks = (n + kRowsPerBlock - 1) / kRowsPerBlock;
+    LaunchKernel(num_main_blocks, 32 * kRowTiles * kKSplit, device.unwrap(), smem_bytes)(
+        kernel,
+        static_cast<bf16_t*>(out.data_ptr()),
+        static_cast<const bf16_t*>(x.data_ptr()),
+        static_cast<const uint8_t*>(nullptr),
+        static_cast<const float*>(nullptr),
+        static_cast<const uint8_t*>(wq.data_ptr()),
+        static_cast<const float*>(ws.data_ptr()),
+        static_cast<const bf16_t*>(nullptr),
+        static_cast<bf16_t*>(nullptr),
+        m,
+        n,
+        k,
+        0u,
+        num_main_blocks,
+        scale_ue8m0);
   }
 
   static void
@@ -409,6 +563,22 @@ struct HopperFp8BlockGemvKernel {
       const tvm::ffi::TensorView side_w,
       const tvm::ffi::TensorView side_out) {
     run_impl(xq, xs, wq, ws, out, &x, &side_w, &side_out);
+  }
+
+  static void run_bf16(
+      const tvm::ffi::TensorView x,
+      const tvm::ffi::TensorView wq,
+      const tvm::ffi::TensorView ws,
+      const tvm::ffi::TensorView out) {
+    run_bf16_impl(x, wq, ws, out, false);
+  }
+
+  static void run_bf16_ue8m0(
+      const tvm::ffi::TensorView x,
+      const tvm::ffi::TensorView wq,
+      const tvm::ffi::TensorView ws,
+      const tvm::ffi::TensorView out) {
+    run_bf16_impl(x, wq, ws, out, true);
   }
 };
 

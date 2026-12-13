@@ -33,6 +33,7 @@ from sglang.srt.layers.quantization.modelopt_quant import (
     _BLOCK_FP8_ALGOS,
     ModelOptMixedPrecisionConfig,
 )
+from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.rotary_embedding.rope_variant import (
     DeepseekScalingRotaryEmbedding,
 )
@@ -70,6 +71,7 @@ from sglang.srt.utils import BumpAllocator, is_hip
 logger = logging.getLogger(__name__)
 
 _LEROPE_ALPHA = "model.lerope_alpha"
+_KV_A_TINY_GEMM_MAX_M = 16
 
 
 def _uses_ml4_push_plane_fusion(hidden_size: int) -> bool:
@@ -173,6 +175,26 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
                 self.hidden_size,
                 eps=config.indexer_norm_eps,
             )
+        self._kv_a_tiny_gemm_fn = None
+        if (
+            envs.SGLANG_ENABLE_SM90_GEMM_MICRO_OPTS.get()
+            and not is_hip()
+            and get_platform().is_sm90
+            and self.kv_a_proj_with_mqa is not None
+            and isinstance(
+                self.kv_a_proj_with_mqa.quant_method, UnquantizedLinearMethod
+            )
+            and self.kv_a_proj_with_mqa.bias is None
+            and self.kv_a_proj_with_mqa.weight.dtype == torch.bfloat16
+        ):
+            from sglang.kernels.ops.gemm.tiny_gemm import (
+                can_use_tiny_gemm,
+                tiny_gemm_bf16,
+            )
+
+            n, k = self.kv_a_proj_with_mqa.weight.shape
+            if can_use_tiny_gemm(n, k):
+                self._kv_a_tiny_gemm_fn = tiny_gemm_bf16
 
     def _build_nope_projections(
         self, *, quant_config: Optional[QuantizationConfig], prefix: str
@@ -245,6 +267,31 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             )
         return latent_cache, latent_cache[..., : self.kv_lora_rank]
 
+    def _project_kv_a(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        use_sm90_tiny = (
+            envs.SGLANG_ENABLE_SM90_GEMM_MICRO_OPTS.get()
+            and get_platform().is_sm90
+            and not get_exec().deterministic.enable_deterministic_inference
+            and not is_batch_invariant_mode_enabled()
+        )
+        kv_a_max_m = 32 if use_sm90_tiny else _KV_A_TINY_GEMM_MAX_M
+        if (
+            use_sm90_tiny
+            and self._kv_a_tiny_gemm_fn is not None
+            and hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.ndim == 2
+            and 1 <= hidden_states.shape[0] <= kv_a_max_m
+            and hidden_states.is_contiguous()
+            and not getattr(self.kv_a_proj_with_mqa, "set_lora", False)
+            and self.kv_a_proj_with_mqa.weight.dtype == torch.bfloat16
+            and self.kv_a_proj_with_mqa.weight.is_contiguous()
+        ):
+            return self._kv_a_tiny_gemm_fn(
+                hidden_states, self.kv_a_proj_with_mqa.weight
+            )
+        return self.kv_a_proj_with_mqa(hidden_states)[0]
+
     def prepare_q_latent_without_q_lora(
         self,
         positions: torch.Tensor,
@@ -284,7 +331,7 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
         # SSMax is a per-token, per-head scalar, so it commutes with RoPE.
         q = self._apply_ssmax(q, positions)
         if self.save_kv_cache:
-            latent_cache = self.kv_a_proj_with_mqa(hidden_states)[0]
+            latent_cache = self._project_kv_a(hidden_states)
             k_nope = self.kv_a_layernorm(latent_cache[..., : self.kv_lora_rank])
         else:
             latent_cache, k_nope = self._make_consumer_latent_placeholder(

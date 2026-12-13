@@ -82,6 +82,11 @@ def _jit_hopper_fp8_block_gemv_module(
         cuda_wrappers=[
             ("run", f"sglang::HopperFp8BlockGemvKernel<{args}>::run"),
             ("run_side", f"sglang::HopperFp8BlockGemvKernel<{args}>::run_side"),
+            ("run_bf16", f"sglang::HopperFp8BlockGemvKernel<{args}>::run_bf16"),
+            (
+                "run_bf16_ue8m0",
+                f"sglang::HopperFp8BlockGemvKernel<{args}>::run_bf16_ue8m0",
+            ),
         ],
         extra_cuda_cflags=["-O3"],
     )
@@ -145,3 +150,30 @@ def hopper_fp8_block_gemv(
     side_out = torch.empty((m, side_w.shape[0]), dtype=torch.bfloat16, device=xq.device)
     module.run_side(xq, xs, wq, ws, out, x_bf16, side_w, side_out)
     return out, side_out
+
+
+def hopper_fp8_block_gemv_bf16(
+    x_bf16: torch.Tensor,
+    wq: torch.Tensor,
+    ws: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+    *,
+    scale_ue8m0: bool = False,
+) -> torch.Tensor:
+    """out[M, N] (bf16) = quant_1x128(x_bf16[M, K]) @ wq[N, K]^T with fused BF16->FP8 quant.
+
+    Quantizes ``x_bf16`` (bfloat16, contiguous, 16-byte aligned) in registers
+    directly into the SMEM activation/scale slabs before running the Hopper
+    block-FP8 GEMV MMA loop, eliminating the separate
+    ``sglang_per_token_group_quant_fp8`` launch and global-memory round-trip.
+    """
+    m, k = x_bf16.shape
+    n = wq.shape[0]
+    if out is None:
+        out = torch.empty((m, n), dtype=torch.bfloat16, device=x_bf16.device)
+    module = _jit_hopper_fp8_block_gemv_module(*_config(m, n, k))
+    if scale_ue8m0:
+        module.run_bf16_ue8m0(x_bf16, wq, ws, out)
+    else:
+        module.run_bf16(x_bf16, wq, ws, out)
+    return out

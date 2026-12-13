@@ -2899,6 +2899,13 @@ class Envs:
     SGLANG_OPT_ERNIE5_5_FUSE_INEXACT = EnvBool(True)
 
     # ===================================================================
+    # SM90 (Hopper) GEMM & Mistral Large 4 / DSpark
+    # ===================================================================
+    # SM90 small-M Hopper MLA BMM, expanded tiny_gemm, fused FP8 block-GEMV quant,
+    # and single-launch 1-group softmax moe_fused_gate. Disabled under deterministic mode.
+    SGLANG_ENABLE_SM90_GEMM_MICRO_OPTS = EnvBool(True)
+
+    # ===================================================================
     # Symmetric memory
     # ===================================================================
     SGLANG_SYMM_MEM_PREALLOC_GB_SIZE = EnvInt(-1)

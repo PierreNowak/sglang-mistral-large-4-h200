@@ -778,6 +778,22 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             params_dtype=torch.bfloat16,
             prefix=add_prefix("wk_weights_proj", prefix),
         )
+        self._wk_weights_tiny_gemm_fn = None
+        if (
+            envs.SGLANG_ENABLE_SM90_GEMM_MICRO_OPTS.get()
+            and _is_cuda
+            and get_platform().is_sm90
+            and self.wk_weights_proj.bias is None
+            and self.wk_weights_proj.weight.dtype == torch.bfloat16
+        ):
+            from sglang.kernels.ops.gemm.tiny_gemm import (
+                can_use_tiny_gemm,
+                tiny_gemm_bf16,
+            )
+
+            n, k = self.wk_weights_proj.weight.shape
+            if can_use_tiny_gemm(n, k):
+                self._wk_weights_tiny_gemm_fn = tiny_gemm_bf16
 
     @contextlib.contextmanager
     def _with_real_sm_count(self):
@@ -915,11 +931,41 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             # (fp8, scale, bf16) activation tuple.
             if isinstance(x, tuple) and len(x) == 3:
                 x = x[2]
-            kw = self.wk_weights_proj(x)[0]
+            use_sm90_tiny = (
+                envs.SGLANG_ENABLE_SM90_GEMM_MICRO_OPTS.get()
+                and get_platform().is_sm90
+                and not get_exec().deterministic.enable_deterministic_inference
+            )
+            max_m = 128 if use_sm90_tiny else _MERGED_K_GATE_MAX_M
+            if (
+                use_sm90_tiny
+                and self._wk_weights_tiny_gemm_fn is not None
+                and isinstance(x, torch.Tensor)
+                and x.is_cuda
+                and x.dtype == torch.bfloat16
+                and x.ndim == 2
+                and 1 <= x.shape[0] <= max_m
+                and x.is_contiguous()
+                and not getattr(self.wk_weights_proj, "set_lora", False)
+                and self.wk_weights_proj.weight.dtype == torch.bfloat16
+                and self.wk_weights_proj.weight.is_contiguous()
+            ):
+                kw = self._wk_weights_tiny_gemm_fn(x, self.wk_weights_proj.weight)
+            else:
+                kw = self.wk_weights_proj(x)[0]
         else:
             from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
 
-            if x.shape[0] <= _MERGED_K_GATE_MAX_M:
+            use_sm90_tiny = (
+                envs.SGLANG_ENABLE_SM90_GEMM_MICRO_OPTS.get()
+                and get_platform().is_sm90
+                and not get_exec().deterministic.enable_deterministic_inference
+            )
+            max_m = 128 if use_sm90_tiny else _MERGED_K_GATE_MAX_M
+            if (
+                not get_exec().deterministic.enable_deterministic_inference
+                and x.shape[0] <= max_m
+            ):
                 kw = tiny_gemm_bf16(x, self._wk_gate_weight)
             else:
                 kw = torch.mm(x, self._wk_gate_weight.t())
