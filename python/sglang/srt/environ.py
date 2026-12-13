@@ -1840,6 +1840,12 @@ class Envs:
     # standard dispatcher, and the triton MoE runner; falls back silently
     # otherwise.
     SGLANG_OPT_MOE_QUANT_ONCE = EnvBool(False)
+    # Hopper SM90 (sm_90a) NVFP4 W4A16 persistent XDEC MoE kernel (E_local <= 160).
+    # Auto-gated by SM90 capability and disabled under --enable-deterministic-inference.
+    SGLANG_ENABLE_SM90_XDEC_MOE = EnvBool(True)
+    # Token-count threshold above which SM90 XDEC switches from the decode kernel
+    # to the persistent prefill kernel; 0 selects the shape-based auto threshold.
+    SGLANG_SM90_XDEC_PREFILL_MIN_TOKENS = EnvInt(0)
 
     # ===================================================================
     # DeepGEMM Mega MoE
@@ -1937,6 +1943,11 @@ class Envs:
     SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB = EnvInt(_k31_gb_best(32 * 1024, 16 * 1024))
     SGLANG_FORCE_CUSTOM_ALL_REDUCE_V2_PULL_SIZE_KB = EnvInt(None)
     SGLANG_FORCE_CUSTOM_ALL_REDUCE_V2_PUSH_SIZE_KB = EnvInt(None)
+    # Optional override for CustomAllReduceV2 multicast CTA count (0 keeps tuned default).
+    SGLANG_CUSTOM_ALL_REDUCE_V2_MC_BLOCKS = EnvInt(0)
+    # SM90 NVLS pull/push all-reduce + AddRMSNorm + FP8 quant fusion and CARv2 mc_out.
+    # Auto-gated by SM90 capability and disabled under --enable-deterministic-inference.
+    SGLANG_ENABLE_SM90_COMM_NORM_FUSION = EnvBool(True)
     # See docs/references/environment_variables.
     SGLANG_ENABLE_PCIE_IPC_ALLREDUCE = EnvBool(False)
     SGLANG_PCIE_IPC_MAX_NUMEL = EnvInt(0)
@@ -2648,6 +2659,10 @@ class Envs:
     # "cuda" = the hand-written SM90 WGMMA kernel (bitwise identical to the
     # Triton two_dot variant, 1.16-1.38x faster across GLM/DS shapes).
     SGLANG_OPT_Q8KV8_QPREP_VARIANT = EnvStr("auto")
+    # SM90 DSA fast path: Q8KV8 V3 union-8 prefill, BF16-KV union-4 verify (BS>=32),
+    # TP-sharded indexer with direct P2P NVLink AllGatherV, and hoisted FA3 metadata.
+    # Auto-gated by SM90 capability and disabled under --enable-deterministic-inference.
+    SGLANG_ENABLE_SM90_DSA_FAST_PATH = EnvBool(True)
 
     # ===================================================================
     # Muse Spark
@@ -2882,6 +2897,17 @@ class Envs:
     # Fusions not bit-exact with the eager ops: the input RMSNorm into mhc_pre,
     # and the VHA postmix into the wo_a fp8 quant.
     SGLANG_OPT_ERNIE5_5_FUSE_INEXACT = EnvBool(True)
+
+    # ===================================================================
+    # SM90 (Hopper) GEMM & Mistral Large 4 / DSpark
+    # ===================================================================
+    # SM90 small-M Hopper MLA BMM, expanded tiny_gemm, fused FP8 block-GEMV quant,
+    # and single-launch 1-group softmax moe_fused_gate. Disabled under deterministic mode.
+    SGLANG_ENABLE_SM90_GEMM_MICRO_OPTS = EnvBool(True)
+    # Mistral Large 4 & DSpark SM90 runtime optimizations (fused SSMax, static zeros,
+    # alt-stream overlap, FA3 draft metadata glue, vocab-parallel FP8 LM head, fused
+    # verify softmax, and model-scoped SM90 defaults).
+    SGLANG_ENABLE_ML4_DSPARK_SM90_OPTS = EnvBool(True)
 
     # ===================================================================
     # Symmetric memory

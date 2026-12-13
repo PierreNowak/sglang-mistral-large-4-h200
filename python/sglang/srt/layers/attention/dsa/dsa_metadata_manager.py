@@ -212,6 +212,15 @@ class DSAMetadataManagementMixin:
             )
             and _match(dst.pooled_topk_v2_plan, src.pooled_topk_v2_plan)
             and _match(dst.kpool_write_plan, src.kpool_write_plan)
+            and _match(dst.fa3_scheduler_metadata, src.fa3_scheduler_metadata)
+        ):
+            return False
+        if (
+            dst.fa3_scheduler_metadata is not None
+            and (
+                dst.fa3_scheduler_metadata.shape != src.fa3_scheduler_metadata.shape
+                or dst.fa3_scheduler_metadata.dtype != src.fa3_scheduler_metadata.dtype
+            )
         ):
             return False
         dst_plan, src_plan = dst.kpool_write_plan, src.kpool_write_plan
@@ -264,6 +273,10 @@ class DSAMetadataManagementMixin:
                 )
             if metadata.topk_v2_plan is not None:
                 metadata.topk_v2_plan.copy_(src_metadata.topk_v2_plan)
+            if metadata.fa3_scheduler_metadata is not None:
+                metadata.fa3_scheduler_metadata.copy_(
+                    src_metadata.fa3_scheduler_metadata
+                )
             # Decode: the 2D ctx lens are a (bs, 1) view of this backend's own
             # cache_seqlens_int32 (just refreshed by the base copy above); keep
             # the exact refresh the recompute path performs -- it is a single

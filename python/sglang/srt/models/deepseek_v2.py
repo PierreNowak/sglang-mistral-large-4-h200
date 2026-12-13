@@ -91,6 +91,7 @@ from sglang.srt.layers.cp.utils import cp_gather_full_sequence_states
 from sglang.srt.layers.dcp.planner import (
     prepare_decode_context_parallel_metadata,
 )
+from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.flashinfer_comm_fusion import uses_cutedsl_ar_fusion
 from sglang.srt.layers.layer_boundary import (
     SumGroup,
@@ -145,6 +146,7 @@ from sglang.srt.layers.moe.utils import (
     is_sbo_enabled,
     is_tbo_enabled,
     should_add_replicated_moe_output,
+    should_skip_mlp_all_reduce,
     sum_post_experts_output,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -213,7 +215,9 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_musa,
     _is_npu,
     _is_xpu,
+    _maybe_carv2_mc_out_for_row_linear,
     is_wint4afp8_or_wint4a16_config,
+    supports_sm90_deepgemm_block128_fp8,
 )
 from sglang.srt.models.utils import is_non_idle_and_non_empty
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
@@ -310,10 +314,12 @@ class DeepseekV2MLP(nn.Module):
         allow_fused_down: Optional[bool] = None,
         *,
         parallel_group: LinearParallelGroup = "tp",
+        allow_carv2_mc_out: bool = False,
     ) -> None:
         super().__init__()
         self.is_replicated = parallel_group == "replicated"
         self.swiglu_limit = swiglu_limit
+        self._allow_carv2_mc_out = allow_carv2_mc_out
         # The fused down path calls deepgemm directly and runs no all-reduce.
         self.allow_fused_down = (
             not reduce_results if allow_fused_down is None else allow_fused_down
@@ -359,9 +365,33 @@ class DeepseekV2MLP(nn.Module):
         forward_batch=None,
         gemm_output_zero_allocator: BumpAllocator = None,
         gateup_pre_quant: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        output_tensor: Optional[torch.Tensor] = None,
     ):
-        if self.is_replicated and x.shape[0] == 0:
-            return x
+        sm90_pre_quant = (
+            x.__dict__.pop("_sm90_fp8_pre_quant", None)
+            if isinstance(x, torch.Tensor)
+            else None
+        )
+        x_rows = x[0].shape[0] if isinstance(x, tuple) else x.shape[0]
+        if self.is_replicated and x_rows == 0:
+            return x[0] if isinstance(x, tuple) else x
+        if (
+            gateup_pre_quant is None
+            and isinstance(x, tuple)
+            and len(x) == 2
+            and supports_sm90_deepgemm_block128_fp8(self.gate_up_proj)
+        ):
+            gateup_pre_quant = x
+        elif (
+            gateup_pre_quant is None
+            and sm90_pre_quant is not None
+            and not torch.compiler.is_compiling()
+            and not get_forward().sp_active
+            and sm90_pre_quant[0].shape == x.shape
+            and sm90_pre_quant[0].device == x.device
+            and supports_sm90_deepgemm_block128_fp8(self.gate_up_proj)
+        ):
+            gateup_pre_quant = sm90_pre_quant
 
         if (
             getattr(self, "_enable_nvfp4_gemm_swiglu_fusion", False)
@@ -514,9 +544,58 @@ class DeepseekV2MLP(nn.Module):
                 M, N = gate_up.shape
                 x = gate_up.new_empty((M, N // 2))
                 silu_and_mul_clamp(gate_up, x, float(self.swiglu_limit))
+        elif (
+            envs.SGLANG_ENABLE_SM90_COMM_NORM_FUSION.get()
+            and get_platform().is_sm90
+            and not get_exec().deterministic.enable_deterministic_inference
+            and _is_cuda
+            and not torch.compiler.is_compiling()
+            and not get_forward().sp_active
+            and isinstance(gate_up, torch.Tensor)
+            and gate_up.is_cuda
+            and gate_up.ndim == 2
+            and gate_up.dtype == torch.bfloat16
+            and gate_up.shape[0] > 8
+            and gate_up.is_contiguous()
+            and gate_up.data_ptr() % 32 == 0
+            and gate_up.shape[1] % 256 == 0
+            and getattr(self.down_proj, "input_is_parallel", True)
+            and supports_sm90_deepgemm_block128_fp8(self.down_proj)
+            and not (
+                gate_up.shape[0] <= 16
+                and self.down_proj.weight.shape[0] <= 1536
+            )
+        ):
+            from sglang.kernels.ops.quantization.per_token_group_quant import (
+                per_token_group_quant,
+            )
+
+            x = per_token_group_quant(
+                gate_up,
+                group_size=128,
+                scale_ue8m0=False,
+                fuse_silu_and_mul=True,
+                out_dtype=torch.float8_e4m3fn,
+                column_major_scales=True,
+                silu_and_mul_mode="dense",
+            )
         else:
             x = self.act_fn(gate_up)
-        x, _ = self.down_proj(x)
+        mc_out = (
+            _maybe_carv2_mc_out_for_row_linear(self.down_proj, x)
+            if (
+                self._allow_carv2_mc_out
+                and not self.is_replicated
+                and not should_skip_mlp_all_reduce()
+                and not is_dense_ffn_fully_dp()
+            )
+            else None
+        )
+        down_out = output_tensor if output_tensor is not None else mc_out
+        if down_out is not None:
+            x, _ = self.down_proj(x, output_tensor=down_out)
+        else:
+            x, _ = self.down_proj(x)
         return x
 
 
@@ -1122,6 +1201,11 @@ class DeepseekV2MoE(nn.Module):
         )
         from sglang.srt.layers.moe.mega_moe import forward_mega_moe, should_use_mega_moe
 
+        if (skip_shared_experts or self.num_fused_shared_experts != 0) and isinstance(
+            hidden_states, torch.Tensor
+        ):
+            hidden_states.__dict__.pop("_sm90_fp8_pre_quant", None)
+
         routed = self.__dict__.pop("_routed_prequant", None)
         if routed is not None:
             return self._forward_routed_prequant(
@@ -1497,6 +1581,66 @@ class DeepseekV2MoE(nn.Module):
         ):
             return self.forward_cpu(hidden_states)
         defer_shared = not self.experts.moe_runner_config.inplace
+        xdec_sm90_fused = (
+            envs.SGLANG_ENABLE_SM90_XDEC_MOE.get()
+            and get_platform().is_sm90
+            and not get_exec().deterministic.enable_deterministic_inference
+        )
+        fuse_xdec_shared = (
+            xdec_sm90_fused
+            and hidden_states.shape[0] > 0
+            and not self._shared_expert_tp1
+            and not self._fuse_shared_experts_inside_sbo
+            and not skip_shared_experts
+            and self.shared_experts is not None
+            and getattr(self.experts, "use_sm90_xdec_moe", False)
+            and not return_moe_output
+            and not leave_output_sum
+            and not is_in_tc_piecewise_cuda_graph()
+        )
+        if fuse_xdec_shared:
+            defer_shared = False
+        pre_mc_out_buf = None
+        if (
+            xdec_sm90_fused
+            and fuse_xdec_shared
+            and envs.SGLANG_ENABLE_SM90_COMM_NORM_FUSION.get()
+            and not get_exec().deterministic.enable_deterministic_inference
+            and not torch.compiler.is_compiling()
+            and self.tp_size > 1
+            and self.moe_ep_size == 1
+            and get_parallel().dwdp_size == 1
+            and not should_skip_mlp_all_reduce()
+            and not get_forward().sp_active
+            and not is_dp_attention_enabled()
+            and not get_parallel().enable_prefill_cp
+            and get_parallel().attn_cp_size == 1
+            and get_parallel().attn_tp_size == get_parallel().tp_size
+            and not get_attn_tp_context().input_scattered
+            and not get_exec().comm.enable_quant_communications
+            and not get_exec().overlap.enable_two_batch_overlap
+            and not is_in_tc_piecewise_cuda_graph()
+            and (
+                is_in_breakable_cuda_graph()
+                or not torch.cuda.is_current_stream_capturing()
+            )
+            and not return_moe_output
+            and not leave_output_sum
+        ):
+            ca_comm = getattr(get_parallel().tp_group, "ca_comm", None)
+            if ca_comm is not None and (
+                is_in_breakable_cuda_graph()
+                or not getattr(ca_comm, "_in_capture", False)
+            ):
+                mc_fn = getattr(ca_comm, "mc_out", None)
+                if mc_fn is not None:
+                    cand = mc_fn(
+                        hidden_states.shape[0],
+                        hidden_states.shape[1],
+                        hidden_states.dtype,
+                    )
+                    if cand is not None and cand.data_ptr() != hidden_states.data_ptr():
+                        pre_mc_out_buf = cand
         # PoC (SGLANG_DP_SHARED_EXPERT_LOCAL): shared expert is computed on the LOCAL
         # hidden in the decoder layer (before the dp gather) and added after the
         # reduce_scatterv. When set, never compute/add it here (on the global buffer).
@@ -1518,6 +1662,7 @@ class DeepseekV2MoE(nn.Module):
                     hidden_states,
                     gemm_output_zero_allocator,
                     pre_quant_input=pre_quant_input,
+                    output_tensor=pre_mc_out_buf,
                 )
             topk_output = (
                 _hip_moe.smallm_router_topk_output(self, hidden_states)
@@ -1573,6 +1718,85 @@ class DeepseekV2MoE(nn.Module):
                 topk_output,
                 pre_quant_input=pre_quant_input,
             )
+        elif fuse_xdec_shared and shared_output is not None:
+            if (
+                xdec_sm90_fused
+                and (
+                    pre_mc_out_buf is None
+                    or shared_output.data_ptr() == pre_mc_out_buf.data_ptr()
+                )
+                and shared_output.data_ptr() != hidden_states.data_ptr()
+            ):
+                # shared_output is already in mc_out (or its own output buf):
+                # accumulate routed output directly into it (TMA cp.reduce.async.bulk
+                # in prefill, or in-place Combine residual add in decode).
+                self.experts._xdec_pending_residual = None
+                self.experts._xdec_pending_out = shared_output
+                self.experts._xdec_pending_out_accumulated = True
+            else:
+                self.experts._xdec_pending_residual = shared_output
+                self.experts._xdec_pending_out_accumulated = False
+                mc_out_buf = None
+                if (
+                    envs.SGLANG_ENABLE_SM90_COMM_NORM_FUSION.get()
+                    and get_platform().is_sm90
+                    and not get_exec().deterministic.enable_deterministic_inference
+                    and not torch.compiler.is_compiling()
+                    and self.tp_size > 1
+                    and self.moe_ep_size == 1
+                    and get_parallel().dwdp_size == 1
+                    and not should_skip_mlp_all_reduce()
+                    and not get_forward().sp_active
+                    and not is_dp_attention_enabled()
+                    and not get_parallel().enable_prefill_cp
+                    and get_parallel().attn_cp_size == 1
+                    and get_parallel().attn_tp_size == get_parallel().tp_size
+                    and not get_attn_tp_context().input_scattered
+                    and not get_exec().comm.enable_quant_communications
+                    and not get_exec().overlap.enable_two_batch_overlap
+                    and not is_in_tc_piecewise_cuda_graph()
+                    and (
+                        is_in_breakable_cuda_graph()
+                        or not torch.cuda.is_current_stream_capturing()
+                    )
+                    and not return_moe_output
+                    and not leave_output_sum
+                    and not defer_shared
+                    and not self._shared_expert_tp1
+                ):
+                    ca_comm = getattr(get_parallel().tp_group, "ca_comm", None)
+                    if ca_comm is not None and (
+                        is_in_breakable_cuda_graph()
+                        or not getattr(ca_comm, "_in_capture", False)
+                    ):
+                        mc_fn = getattr(ca_comm, "mc_out", None)
+                        if mc_fn is not None:
+                            cand = mc_fn(
+                                hidden_states.shape[0],
+                                hidden_states.shape[1],
+                                hidden_states.dtype,
+                            )
+                            if (
+                                cand is not None
+                                and cand.data_ptr() != hidden_states.data_ptr()
+                                and cand.data_ptr() != shared_output.data_ptr()
+                            ):
+                                mc_out_buf = cand
+                self.experts._xdec_pending_out = mc_out_buf
+            try:
+                final_hidden_states = self.experts(
+                    hidden_states,
+                    topk_output,
+                )
+                if (
+                    getattr(self.experts, "_xdec_pending_residual", None) is None
+                    and not getattr(self.experts, "_xdec_pending_out_accumulated", False)
+                ):
+                    shared_output = None
+            finally:
+                self.experts._xdec_pending_residual = None
+                self.experts._xdec_pending_out = None
+                self.experts._xdec_pending_out_accumulated = False
         else:
             final_hidden_states = self.experts(
                 hidden_states,
@@ -1903,21 +2127,51 @@ class DeepseekV2MoE(nn.Module):
         hidden_states,
         gemm_output_zero_allocator: BumpAllocator = None,
         pre_quant_input: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        output_tensor: Optional[torch.Tensor] = None,
     ):
+        sm90_pre_quant = (
+            hidden_states.__dict__.pop("_sm90_fp8_pre_quant", None)
+            if isinstance(hidden_states, torch.Tensor)
+            else None
+        )
         if (hidden_states.shape[0] > 0) and (self.num_fused_shared_experts == 0):
             if pre_quant_input is None and _is_hip:
                 # the gfx950 FFN norm launch's fp8 + ue8m0 of these rows
                 pre_quant_input = getattr(hidden_states, "_hip_mxfp8_operand", None)
+            if (
+                pre_quant_input is None
+                and sm90_pre_quant is not None
+                and not torch.compiler.is_compiling()
+                and not get_forward().sp_active
+                and sm90_pre_quant[0].shape == hidden_states.shape
+                and sm90_pre_quant[0].device == hidden_states.device
+                and supports_sm90_deepgemm_block128_fp8(
+                    self.shared_experts.gate_up_proj
+                )
+            ):
+                if not torch.cuda.is_current_stream_capturing():
+                    cur_stream = torch.cuda.current_stream()
+                    sm90_pre_quant[0].record_stream(cur_stream)
+                    sm90_pre_quant[1].record_stream(cur_stream)
+                pre_quant_input = sm90_pre_quant
             if pre_quant_input is not None:
                 # SGLANG_OPT_MOE_QUANT_ONCE: (q, s) rows may be padded to a
                 # multiple of 4; the padded rows flow through the MLP (all ops
                 # are row-local) and are sliced off here.
+                can_out = (
+                    output_tensor is not None
+                    and pre_quant_input[0].shape[0] == hidden_states.shape[0]
+                )
                 out = self.shared_experts(
-                    hidden_states, gateup_pre_quant=pre_quant_input
+                    hidden_states,
+                    gateup_pre_quant=pre_quant_input,
+                    output_tensor=output_tensor if can_out else None,
                 )
                 return out[: hidden_states.shape[0]]
             return self.shared_experts(
-                hidden_states, gemm_output_zero_allocator=gemm_output_zero_allocator
+                hidden_states,
+                gemm_output_zero_allocator=gemm_output_zero_allocator,
+                output_tensor=output_tensor,
             )
         else:
             return None
@@ -2913,12 +3167,29 @@ class DeepseekV2DecoderLayer(nn.Module):
                 swiglu_limit=getattr(config, "swiglu_limit", None),
                 reduce_results=False,
                 allow_fused_down=False,
+                allow_carv2_mc_out=True,
             )
 
         self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
+        _ffn_fp8_consumer = (
+            self.mlp.shared_experts.gate_up_proj
+            if (
+                isinstance(self.mlp, DeepseekV2MoE)
+                and self.mlp.shared_experts is not None
+                and self.mlp.num_fused_shared_experts == 0
+            )
+            else (
+                self.mlp.gate_up_proj if isinstance(self.mlp, DeepseekV2MLP) else None
+            )
+        )
+        if _ffn_fp8_consumer is not None:
+            self.post_attention_layernorm.enable_sm90_fp8_pre_quant(
+                _ffn_fp8_consumer,
+                skip_bf16=isinstance(self.mlp, DeepseekV2MLP),
+            )
 
         self._gfx95_quant_format = self._detect_gfx95_quant_format()
 
@@ -3098,12 +3369,23 @@ class DeepseekV2DecoderLayer(nn.Module):
         if isinstance(self.mlp, DeepseekV2MLP):
             gemm_output_zero_allocator = None
 
+        _ca_comm = (
+            getattr(get_parallel().tp_group, "ca_comm", None)
+            if isinstance(hidden_states_orig, torch.Tensor)
+            else None
+        )
+        _is_pull_fn = getattr(_ca_comm, "is_pull_buffer", None)
         if (
             isinstance(self.mlp, DeepseekV2MoE)
             and not self.mlp.experts.moe_runner_config.inplace
             and not torch.compiler.is_compiling()
             # A deferred MoE finalize handoff from the previous layer is no buffer.
             and isinstance(hidden_states_orig, torch.Tensor)
+            and not (_is_pull_fn is not None and _is_pull_fn(hidden_states_orig))
+            and (
+                not isinstance(hidden_states, torch.Tensor)
+                or hidden_states_orig.data_ptr() != hidden_states.data_ptr()
+            )
         ):
             from sglang.srt.layers.moe.moe_runner.base import moe_output_buffer_ctx
 

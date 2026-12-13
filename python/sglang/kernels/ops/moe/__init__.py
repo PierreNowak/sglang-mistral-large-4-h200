@@ -485,3 +485,15 @@ for _name in ("dispatch", "grouped_w4a8_linear"):
         )
     )
 del _name
+
+# Hopper SM90 (sm_90a) NVFP4 W4A16 persistent XDEC MoE (E_local <= 160).
+register_kernel(
+    KernelSpec(
+        op="moe.sm90_nvfp4_w4a16_moe",
+        backend=KernelBackend.KDA,
+        target="sglang.kernels.kda_kernels.sm90_nvfp4_w4a16_moe:sm90_nvfp4_w4a16_moe",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(9, 0))}
+        ),
+    )
+)

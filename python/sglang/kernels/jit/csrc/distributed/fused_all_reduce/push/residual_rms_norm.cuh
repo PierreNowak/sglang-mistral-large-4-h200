@@ -27,6 +27,31 @@ void all_reduce_residual_norm(
   Launcher::template launch<ONE_WAVE, Pro, Epi>(comm, shape, pro, epi);
 }
 
+// Fused all-reduce + residual add + RMSNorm + per-token group-128 FP8 quant (col-major FP32 scales).
+template <uint32_t kWorldSize, uint32_t kHiddenSize, uint32_t kClusterSize, bool kUsePDL, bool kTwoShot>
+void all_reduce_residual_norm_fp8_quant(
+    CommunicatorRef comm,
+    TensorView out,
+    TensorView partial,
+    TensorView residual,
+    TensorView residual_out,
+    TensorView norm_weight,
+    float eps,
+    TensorView quantized,
+    TensorView scales) {
+  static_assert(kHiddenSize % 128 == 0, "group-128 fp8 quant requires kHiddenSize % 128 == 0");
+  static_assert(
+      RowTile<kHiddenSize, kClusterSize>::kNumThreads % 16 == 0,
+      "half-warp group-128 quant requires kNumThreads % 16 == 0");
+  using Launcher = PushLauncher<kWorldSize, kHiddenSize, kClusterSize, kUsePDL, kTwoShot>;
+  using Pro = Load;
+  using Epi = ResidualRMSNorm<kHiddenSize, /*kQuant=*/true>;
+  CallShape shape;
+  const auto pro = Pro::make_params(shape, partial, kHiddenSize);
+  const auto epi = Epi::make_params(shape, out, residual, residual_out, norm_weight, eps, quantized, scales);
+  Launcher::template launch<ONE_WAVE, Pro, Epi>(comm, shape, pro, epi);
+}
+
 // The partial is the MoE finalize (+ `shared_output` when given).
 template <
     uint32_t kWorldSize,

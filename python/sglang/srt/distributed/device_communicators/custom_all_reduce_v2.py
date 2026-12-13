@@ -446,6 +446,14 @@ class CustomAllReduceV2:
         self._lease: WorkspaceLease = _lease
         if not _lease.has_multicast or not self._has_pull:
             self.config = self.config._replace(num_mc_blocks=None)
+        elif (
+            self.config.num_mc_blocks is not None
+            and envs.SGLANG_CUSTOM_ALL_REDUCE_V2_MC_BLOCKS.get() > 0
+        ):
+            mc_blocks = min(
+                envs.SGLANG_CUSTOM_ALL_REDUCE_V2_MC_BLOCKS.get(), num_pull_blocks
+            )
+            self.config = self.config._replace(num_mc_blocks=mc_blocks)
         self._hier: Optional[DpxHierAllReduce] = None
         if hier_max_bytes:
             self._hier = DpxHierAllReduce(
@@ -526,6 +534,49 @@ class CustomAllReduceV2:
     def has_multicast(self) -> bool:
         return self._lease.has_multicast
 
+    def mc_out(
+        self, m: int, n: int, dtype: torch.dtype = torch.bfloat16
+    ) -> Optional[torch.Tensor]:
+        """Return a view into this rank's pull workspace as ``[m, n]`` when the
+        subsequent all-reduce will run multicast 2-shot pull in-place (zero D2D
+        staging copies), or ``None`` otherwise."""
+        if (
+            self.disabled
+            or not self._has_pull
+            or self.config.num_mc_blocks is None
+            or self.forced_algo is not None
+            or dtype not in SUPPORTED_DTYPES
+            or m <= 0
+            or n <= 0
+        ):
+            return None
+        nbytes = m * n * dtype.itemsize
+        if nbytes <= 0 or nbytes > self._max_pull_size or nbytes % 16 != 0:
+            return None
+        choice = choose_algo(
+            self.config, nbytes, can_use_graph=self._can_use_graph()
+        )
+        if choice is None or not choice.use_multicast or choice.use_graph:
+            return None
+        pull_bufs = self._lease.data.pull_buffers
+        if pull_bufs is None:
+            return None
+        return pull_bufs[self.rank][:nbytes].view(dtype).view(m, n)
+
+    def is_pull_buffer(self, inp: torch.Tensor) -> bool:
+        """Return True if ``inp`` points at this rank's pull workspace buffer."""
+        if (
+            self.disabled
+            or not self._has_pull
+            or not self._lease._workspace.finalized
+        ):
+            return False
+        pull_bufs = self._lease.data.pull_buffers
+        return (
+            pull_bufs is not None
+            and inp.data_ptr() == pull_bufs[self.rank].data_ptr()
+        )
+
     # ------------------------------------------------------------------
     # Algo selection
     # ------------------------------------------------------------------
@@ -573,6 +624,13 @@ class CustomAllReduceV2:
         if inp_size % 16 != 0:
             return False
         if not is_weak_contiguous(inp):
+            return False
+        if (
+            inp_size > 64 * 1024 * 1024
+            and self.forced_algo is None
+            and self._has_pull
+            and not self.is_pull_buffer(inp)
+        ):
             return False
         if self.forced_algo is not None:
             return inp_size <= self.max_size

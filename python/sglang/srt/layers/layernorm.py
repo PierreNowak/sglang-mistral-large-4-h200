@@ -33,7 +33,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     Phase,
     check_cuda_graph_backend,
 )
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
 from sglang.srt.utils import (
     cpu_has_amx_support,
     is_cuda,
@@ -447,12 +447,175 @@ def _is_static_per_tensor_fp8_linear(quant_method, linear) -> bool:
     return False
 
 
+def _is_deterministic_inference() -> bool:
+    if is_batch_invariant_mode_enabled():
+        return True
+    try:
+        return bool(get_exec().deterministic.enable_deterministic_inference)
+    except ValueError:
+        return False
+
+
+def _should_use_oop_add_rmsnorm(
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+) -> bool:
+    """Use out-of-place fused_add_rmsnorm when SM90 comm/norm fusion is enabled
+    and ``x`` resides on ``ca_comm``'s pull workspace, releasing the workspace
+    before downstream MoE ``mc_out`` and preventing ``self.norm`` from leaking
+    the pull buffer into ``LogitsProcessor``."""
+    if (
+        not envs.SGLANG_ENABLE_SM90_COMM_NORM_FUSION.get()
+        or not get_platform().is_sm90
+        or _is_deterministic_inference()
+    ):
+        return False
+    if (
+        torch.compiler.is_compiling()
+        or x.ndim != 2
+        or x.dtype != torch.bfloat16
+        or residual.dtype != torch.bfloat16
+        or weight.dtype not in (torch.bfloat16, torch.float32)
+        or x.data_ptr() == residual.data_ptr()
+    ):
+        return False
+    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+        is_in_breakable_cuda_graph,
+    )
+
+    in_bcg = is_in_breakable_cuda_graph()
+    if not in_bcg and torch.cuda.is_current_stream_capturing():
+        return False
+    try:
+        tp_group = get_parallel().tp_group
+    except RuntimeError:
+        return False
+    ca_comm = getattr(tp_group, "ca_comm", None)
+    if ca_comm is None or (not in_bcg and getattr(ca_comm, "_in_capture", False)):
+        return False
+    is_pull_fn = getattr(ca_comm, "is_pull_buffer", None)
+    return is_pull_fn is not None and is_pull_fn(x)
+
+
+def _should_use_sm90_fp8_pre_quant(
+    norm: "RMSNorm",
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+) -> bool:
+    """Use fused OOP AddRMSNorm + per-token group-128 FP8 quant when opted in
+    on this norm and ``SGLANG_ENABLE_SM90_COMM_NORM_FUSION`` is enabled on SM90.
+
+    Safe both when ``x`` resides on CARv2's ``pull_bufs`` (never writes to
+    ``x``) and for normal BF16 tensors, in eager and Breakable CUDA Graph mode.
+    """
+    if (
+        not getattr(norm, "_enable_sm90_fp8_pre_quant", False)
+        or not envs.SGLANG_ENABLE_SM90_COMM_NORM_FUSION.get()
+        or not get_platform().is_sm90
+        or _is_deterministic_inference()
+        or norm.fp32_residual
+        or norm.cast_x_before_out_mul
+        or torch.compiler.is_compiling()
+        or not x.is_cuda
+        or x.ndim != 2
+        or x.dtype != torch.bfloat16
+        or residual.dtype != torch.bfloat16
+        or weight.dtype not in (torch.bfloat16, torch.float32)
+        or x.data_ptr() == residual.data_ptr()
+    ):
+        return False
+    min_tokens = getattr(norm, "_sm90_fp8_pre_quant_min_tokens", 1024)
+    if x.shape[0] < min_tokens or x.shape[1] % 128 != 0 or x.shape[1] > 8192:
+        return False
+
+    from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+    from sglang.srt.layers.layer_boundary import (
+        get_attn_tp_context,
+        is_dense_ffn_fully_dp,
+    )
+    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+        is_in_breakable_cuda_graph,
+    )
+    from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+        is_in_tc_piecewise_cuda_graph,
+    )
+    from sglang.srt.model_executor.runner_utils.capture_mode import (
+        get_is_capture_mode,
+    )
+    from sglang.srt.runtime_context import get_forward, get_lora, get_parallel
+
+    if is_in_tc_piecewise_cuda_graph():
+        return False
+    if not is_in_breakable_cuda_graph() and (
+        get_is_capture_mode() or torch.cuda.is_current_stream_capturing()
+    ):
+        return False
+    try:
+        parallel = get_parallel()
+        if (
+            get_forward().sp_active
+            or is_dp_attention_enabled()
+            or is_dense_ffn_fully_dp()
+            or get_lora().enable_lora
+            or parallel.enable_prefill_cp
+            or parallel.attn_cp_size > 1
+            or get_attn_tp_context().input_scattered
+        ):
+            return False
+    except (RuntimeError, ValueError):
+        pass
+
+    consumer = getattr(norm, "_sm90_fp8_pre_quant_consumer", None)
+    if consumer is not None:
+        from sglang.srt.models.deepseek_common.utils import (
+            supports_sm90_deepgemm_block128_fp8,
+        )
+
+        if not supports_sm90_deepgemm_block128_fp8(consumer):
+            return False
+    return True
+
+
+class PreQuantFp8Pair(tuple):
+    """2-tuple ``(fp8, scale)`` exposing ``.shape``/``.device``/``.dtype``/``.is_cuda``/``.ndim``
+    from ``fp8`` so callers inspecting token count or device work while
+    ``isinstance(x, tuple)`` is True for block-FP8 linear dispatch."""
+
+    __slots__ = ()
+
+    @property
+    def shape(self):
+        return self[0].shape
+
+    @property
+    def device(self):
+        return self[0].device
+
+    @property
+    def dtype(self):
+        return self[0].dtype
+
+    @property
+    def is_cuda(self):
+        return self[0].is_cuda
+
+    @property
+    def ndim(self):
+        return self[0].ndim
+
+
 class RMSNorm(BaseFusedOp):
     # Explicit opt-in: implementations must honor use_attn_tp_group=False.
     supports_non_attn_tp_allreduce = True
 
     # The projection that consumes this norm's output; see fuse_input_quant().
     _quant_linear: Optional[nn.Module] = None
+    _enable_sm90_fp8_pre_quant: bool = False
+    _sm90_fp8_pre_quant_consumer: Optional[nn.Module] = None
+    _sm90_fp8_pre_quant_min_tokens: int = 1024
+    _sm90_fp8_pre_quant_skip_bf16: bool = False
 
     def __init__(
         self,
@@ -537,6 +700,26 @@ class RMSNorm(BaseFusedOp):
         projection that consumes this norm's output, whenever forward_cuda can.
         The projection stays out of this module's children."""
         self.__dict__["_quant_linear"] = linear
+
+    def enable_sm90_fp8_pre_quant(
+        self,
+        consumer_linear: Optional[nn.Module] = None,
+        min_tokens: int = 1024,
+        skip_bf16: bool = False,
+    ) -> None:
+        """Opt this norm into fused OOP AddRMSNorm + per-token group-128 FP8
+        quant when ``SGLANG_ENABLE_SM90_COMM_NORM_FUSION`` is enabled on SM90.
+
+        ``consumer_linear`` stays out of module children and is lazily checked
+        for SM90 block-128 DeepGEMM FP8 eligibility after weights load.
+        When ``skip_bf16=True``, the BF16 output tensor is skipped and
+        ``PreQuantFp8Pair((y_fp8, y_scale))`` is returned directly to the
+        FP8-only consumer.
+        """
+        self.__dict__["_enable_sm90_fp8_pre_quant"] = True
+        self.__dict__["_sm90_fp8_pre_quant_consumer"] = consumer_linear
+        self.__dict__["_sm90_fp8_pre_quant_min_tokens"] = min_tokens
+        self.__dict__["_sm90_fp8_pre_quant_skip_bf16"] = bool(skip_bf16)
 
     def forward_cuda(
         self,
@@ -657,7 +840,39 @@ class RMSNorm(BaseFusedOp):
                 # we probably need to add another parameter to fused_add_rmsnorm
                 if post_residual_addition is not None:
                     residual = residual + post_residual_addition
-                if (
+                if not needs_reshape and _should_use_sm90_fp8_pre_quant(
+                    self, x, residual, self.weight.data
+                ):
+                    from sglang.kernels.ops.layernorm.fast_bf16_add_rmsnorm_fp8_quant_oop import (
+                        fast_bf16_add_rmsnorm_fp8_quant_oop,
+                    )
+
+                    skip_bf16 = bool(self._sm90_fp8_pre_quant_skip_bf16)
+                    y_bf16, residual, y_fp8, y_scale = (
+                        fast_bf16_add_rmsnorm_fp8_quant_oop(
+                            x,
+                            residual,
+                            self.weight.data,
+                            self.variance_epsilon,
+                            write_bf16=not skip_bf16,
+                        )
+                    )
+                    if y_bf16 is None:
+                        result = PreQuantFp8Pair((y_fp8, y_scale)), residual
+                    else:
+                        y_bf16._sm90_fp8_pre_quant = (y_fp8, y_scale)
+                        result = y_bf16, residual
+                elif not self.fp32_residual and _should_use_oop_add_rmsnorm(
+                    x, residual, self.weight.data
+                ):
+                    from sglang.kernels.ops.layernorm.fast_bf16_add_rmsnorm_oop import (
+                        fast_bf16_fused_add_rmsnorm_oop,
+                    )
+
+                    result = fast_bf16_fused_add_rmsnorm_oop(
+                        x, residual, self.weight.data, self.variance_epsilon
+                    )
+                elif (
                     self.use_jit_rmsnorm
                     and x.dtype in _JIT_RMSNORM_DTYPES
                     and x.dtype == self.weight.dtype
@@ -665,11 +880,12 @@ class RMSNorm(BaseFusedOp):
                     _jit_fused_add_rmsnorm(
                         x, residual, self.weight.data, self.variance_epsilon
                     )
+                    result = x, residual
                 else:
                     fused_add_rmsnorm(
                         x, residual, self.weight.data, self.variance_epsilon
                     )
-                result = x, residual
+                    result = x, residual
         elif (
             self.use_jit_rmsnorm
             and x.dtype in _JIT_RMSNORM_DTYPES

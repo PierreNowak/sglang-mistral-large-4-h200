@@ -1947,8 +1947,14 @@ def _set_envs_and_config(server_args: ServerArgs):
     if cfg.nnodes > 1 and is_mnnvl_fabric_device():
         os.environ.setdefault("NCCL_CUMEM_ENABLE", "1")
         os.environ.setdefault("NCCL_MNNVL_ENABLE", "1")
-    if "NCCL_CUMEM_ENABLE" not in os.environ or cfg.enable_symm_mem:
-        os.environ["NCCL_CUMEM_ENABLE"] = str(int(cfg.enable_symm_mem))
+    if (
+        "NCCL_CUMEM_ENABLE" not in os.environ
+        or cfg.enable_nccl_nvls
+        or cfg.enable_symm_mem
+    ):
+        os.environ["NCCL_CUMEM_ENABLE"] = str(
+            int(cfg.enable_nccl_nvls or cfg.enable_symm_mem)
+        )
     if (
         "NCCL_NVLS_ENABLE" not in os.environ
         or cfg.enable_nccl_nvls

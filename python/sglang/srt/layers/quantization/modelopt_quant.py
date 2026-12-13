@@ -115,6 +115,15 @@ except ImportError:
 # Initialize logger for the module
 logger = logging.getLogger(__name__)
 
+_SM90_XDEC_BOUND_LOGGED = False
+
+
+def _is_rank0() -> bool:
+    try:
+        return get_parallel().tp_rank == 0
+    except Exception:
+        return True
+
 
 def _sglang_fp4_gemm_fake(
     input: torch.Tensor,
@@ -2972,6 +2981,10 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             return
         use_nvfp4_dispatch = _use_nvfp4_dispatch()
         if moe_runner_backend.is_marlin():
+            # Try SM90 XDEC before Marlin's w1/w3 global-scale collapse so
+            # checkpoints with untied [E, 2] gate/up scales keep full precision.
+            if self._try_prepare_sm90_xdec(layer):
+                return
             # Marlin supports only a single shared w1/w3 weight scale, so collapse
             # the gate/up columns to the gate scale here. Other backends keep the
             # raw scale and split the halves later (see _compute_gemm1_alphas).
@@ -3421,6 +3434,265 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             global_num_experts=global_num_experts,
         )
 
+    def _try_prepare_sm90_xdec(self, layer: torch.nn.Module) -> bool:
+        """Bind SM90 NVFP4 W4A16 persistent XDEC MoE when enabled and supported."""
+        global _SM90_XDEC_BOUND_LOGGED
+
+        if get_exec().deterministic.enable_deterministic_inference:
+            return False
+        if not envs.SGLANG_ENABLE_SM90_XDEC_MOE.get():
+            return False
+        if not self._moe_runner_backend.is_marlin():
+            return False
+        if not get_moe_a2a_backend().is_none():
+            return False
+        if (
+            get_exec().moe.enable_eplb
+            or get_exec().moe.enable_paged_experts
+            or get_parallel().dwdp_size > 1
+        ):
+            return False
+        dev = layer.w13_weight.device
+        if (
+            not is_cuda()
+            or dev.type != "cuda"
+            or torch.cuda.get_device_capability(dev) != (9, 0)
+        ):
+            return False
+        cfg = layer.moe_runner_config
+        if (
+            layer.params_dtype != torch.bfloat16
+            or self.quant_config.group_size != 16
+            or not cfg.is_gated
+            or cfg.activation != "silu"
+            or cfg.no_combine
+            or cfg.apply_router_weight_on_input
+            or cfg.swiglu_limit is not None
+            or cfg.gemm1_alpha is not None
+            or getattr(layer, "w13_bias", None) is not None
+            or getattr(layer, "w2_bias", None) is not None
+            or not (1 <= cfg.top_k <= 8)
+        ):
+            return False
+
+        num_local_experts = layer.w13_weight.shape[0]
+        hidden_size = layer.w13_weight.shape[2] * 2
+        inter_size = layer.intermediate_size_per_partition
+        if hidden_size != layer.hidden_size:
+            return False
+
+        from sglang.kernels.kda_kernels.sm90_nvfp4_w4a16_moe import (
+            MAX_LOCAL_EXPERTS,
+            get_workspace,
+            prepare_sm90_nvfp4_w4a16_weights,
+        )
+
+        if not (
+            1 <= num_local_experts <= MAX_LOCAL_EXPERTS
+            and hidden_size % 512 == 0
+            and 1024 <= hidden_size <= 8192
+            and inter_size % 256 == 0
+            and 512 <= inter_size <= 8192
+        ):
+            return False
+
+        # Flush the previous layer's freed raw-weight segments (released when
+        # stage_module_for_post_load exited on the prior layer) back to CUDA
+        # BEFORE allocating xdec_w13 (630 MiB) and xdec_w2 (315 MiB). Otherwise
+        # PyTorch's caching allocator splits each freed 576 MiB raw w13_weight
+        # segment to satisfy the permanent 315 MiB xdec_w2, permanently
+        # trapping 261 MiB/layer (~17.8 GiB across 71 layers) of unfreeable
+        # segment fragmentation.
+        torch.cuda.empty_cache()
+
+        try:
+            packed = prepare_sm90_nvfp4_w4a16_weights(
+                layer.w13_weight.data,
+                layer.w13_weight_scale.data,
+                layer.w13_weight_scale_2.data,
+                layer.w2_weight.data,
+                layer.w2_weight_scale.data,
+                layer.w2_weight_scale_2.data,
+                global_scale_is_divisor=False,
+            )
+        except ValueError as exc:
+            if _is_rank0():
+                logger.warning(
+                    "SM90 XDEC MoE falling back to Marlin for layer: %s",
+                    exc,
+                )
+            return False
+
+        # Single canonical weight copy: release raw weight and scale tensors.
+        for attr in (
+            "w13_weight",
+            "w2_weight",
+            "w13_weight_scale",
+            "w2_weight_scale",
+            "w13_weight_scale_2",
+            "w2_weight_scale_2",
+        ):
+            if hasattr(layer, attr):
+                delattr(layer, attr)
+
+        layer.xdec_w13 = torch.nn.Parameter(packed.w13, requires_grad=False)
+        layer.xdec_w13_global_scale = torch.nn.Parameter(
+            packed.w13_global_scale, requires_grad=False
+        )
+        layer.xdec_w2 = torch.nn.Parameter(packed.w2, requires_grad=False)
+        layer.xdec_w2_global_scale = torch.nn.Parameter(
+            packed.w2_global_scale, requires_grad=False
+        )
+        del packed
+        layer.use_sm90_xdec_moe = True
+
+        # Pre-build EP local expert mapping and XDEC prefill workspace
+        # outside CUDA graph capture.
+        dispatcher = getattr(layer, "dispatcher", None)
+        if dispatcher is not None and getattr(dispatcher, "prebuild_pending", False):
+            dispatcher.prebuild()
+
+        ws = get_workspace(
+            dev,
+            hidden_size,
+            inter_size,
+            post_norm=False,
+            max_local_experts=128 if num_local_experts <= 128 else MAX_LOCAL_EXPERTS,
+        )
+        chunk_cap = int(getattr(get_exec(), "chunked_prefill_size", 8192) or 8192)
+        chunk_cap = max(128, min(16384, ((chunk_cap + 127) // 128) * 128))
+        ws.reserve_prefill(chunk_cap)
+        layer._xdec_workspace = ws
+
+        # Release old raw weight & repacking scratch blocks back to CUDA so
+        # ModelRunner's mem_get_info() KV-pool sizing sees the full free VRAM.
+        torch.cuda.empty_cache()
+
+        if _is_rank0() and not _SM90_XDEC_BOUND_LOGGED:
+            _SM90_XDEC_BOUND_LOGGED = True
+            logger.info(
+                "Enabled SM90 NVFP4 W4A16 XDEC MoE (E_local=%d, E_global=%d, H=%d, I=%d, ep=%d)",
+                num_local_experts,
+                cfg.num_experts,
+                hidden_size,
+                inter_size,
+                getattr(layer, "moe_ep_size", 1),
+            )
+        else:
+            logger.debug(
+                "Bound SM90 NVFP4 W4A16 XDEC MoE layer (E_local=%d, E_global=%d, H=%d, I=%d)",
+                num_local_experts,
+                cfg.num_experts,
+                hidden_size,
+                inter_size,
+            )
+        return True
+
+    def _apply_sm90_xdec(
+        self,
+        layer: FusedMoE,
+        dispatch_output: StandardDispatchOutput,
+    ) -> CombineInput:
+        from sglang.kernels.kda_kernels.sm90_nvfp4_w4a16_moe import (
+            sm90_nvfp4_w4a16_moe,
+            sm90_nvfp4_w4a16_moe_prefill_min_tokens,
+        )
+        from sglang.srt.layers.moe.moe_runner.marlin import _fused_unpack_packed_topk
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            StandardCombineInput,
+            _map_topk_ids_to_local_experts,
+        )
+
+        hidden_states = dispatch_output.hidden_states
+        topk_output = dispatch_output.topk_output
+        dispatcher = getattr(layer, "dispatcher", None)
+        expert_map = (
+            getattr(dispatcher, "local_expert_mapping", None)
+            if dispatcher is not None
+            else None
+        )
+        if not hasattr(topk_output, "topk_weights"):
+            # PackedTopKOutput bypasses StandardDispatcher's local-expert remapping.
+            topk_ids, topk_weights = _fused_unpack_packed_topk(
+                topk_output.packed_topk_ids
+            )
+            if expert_map is not None:
+                topk_ids = _map_topk_ids_to_local_experts(topk_ids, expert_map)
+        else:
+            topk_ids = topk_output.topk_ids
+            topk_weights = topk_output.topk_weights
+            # StandardDispatcher already remaps StandardTopKOutput.topk_ids to
+            # local ids [-1, E_local - 1] when skip_local_expert_mapping is False.
+            if expert_map is not None and getattr(
+                dispatcher, "skip_local_expert_mapping", False
+            ):
+                topk_ids = _map_topk_ids_to_local_experts(topk_ids, expert_map)
+
+        scale = self.moe_runner_config.routed_scaling_factor
+        if scale is not None and scale != 1.0:
+            topk_weights = topk_weights * scale
+
+        M = hidden_states.shape[0]
+        E = layer.xdec_w13.shape[0]
+        global_E = self.moe_runner_config.num_experts
+        topk = topk_ids.shape[1]
+        pmin_env = envs.SGLANG_SM90_XDEC_PREFILL_MIN_TOKENS.get()
+        if pmin_env > 0:
+            pmin: int | None = pmin_env
+            eff_pmin = pmin_env
+        elif global_E > E:
+            local_route_fraction = min(1.0, float(E) / float(max(global_E, 1)))
+            eff_pmin = sm90_nvfp4_w4a16_moe_prefill_min_tokens(
+                layer.hidden_size,
+                layer.intermediate_size_per_partition,
+                E,
+                topk,
+                local_route_fraction=local_route_fraction,
+            )
+            pmin = eff_pmin
+        else:
+            pmin = None
+            eff_pmin = sm90_nvfp4_w4a16_moe_prefill_min_tokens(
+                layer.hidden_size, layer.intermediate_size_per_partition, E, topk
+            )
+
+        mode = "prefill" if M >= eff_pmin else "decode"
+
+        residual = getattr(layer, "_xdec_pending_residual", None)
+        if residual is not None:
+            layer._xdec_pending_residual = None
+        pending_out = getattr(layer, "_xdec_pending_out", None)
+        if pending_out is not None:
+            layer._xdec_pending_out = None
+        pending_out_accumulated = bool(
+            getattr(layer, "_xdec_pending_out_accumulated", False)
+        )
+        if pending_out_accumulated:
+            layer._xdec_pending_out_accumulated = False
+        out_buf = (
+            pending_out
+            if (
+                pending_out is not None
+                and (mode == "prefill" or pending_out_accumulated)
+            )
+            else None
+        )
+        out = sm90_nvfp4_w4a16_moe(
+            hidden_states=hidden_states,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            w13=layer.xdec_w13,
+            w13_global_scale=layer.xdec_w13_global_scale,
+            w2=layer.xdec_w2,
+            w2_global_scale=layer.xdec_w2_global_scale,
+            out=out_buf,
+            workspace=layer._xdec_workspace,
+            prefill_min_tokens=pmin,
+            residual=residual,
+            out_accumulated=pending_out_accumulated and out_buf is not None,
+        )
+        return StandardCombineInput(hidden_states=out)
+
     def apply(
         self,
         layer: FusedMoE,
@@ -3470,6 +3742,8 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             return self.runner.run(dispatch_output, quant_info)
 
         if moe_runner_backend.is_marlin():
+            if getattr(layer, "use_sm90_xdec_moe", False):
+                return self._apply_sm90_xdec(layer, dispatch_output)
             quant_info = self.get_marlin_quant_info(layer)
             return self.runner.run(dispatch_output, quant_info)
 

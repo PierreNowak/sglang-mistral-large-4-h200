@@ -5,6 +5,7 @@ from typing import Optional
 import torch
 
 from sglang.srt.compilation.compilation_config import register_split_op
+from sglang.srt.environ import envs
 from sglang.srt.layers.cp.interleave import is_interleave_extend
 from sglang.srt.layers.cp.utils import cp_live_store_rows
 from sglang.srt.model_executor.forward_context import get_attn_backend
@@ -79,6 +80,9 @@ def pcg_dsa_indexer_prefill_split(
     in_cp = forward_batch.attn_cp_metadata is not None
     # Empty buffer encodes return_indices=False for graph dispatch.
     return_indices = topk_result.numel() != 0
+    fill_unwritten_topk = (
+        return_indices and envs.SGLANG_ENABLE_SM90_DSA_FAST_PATH.get()
+    )
     k_only = not return_indices or (
         indexer._should_skip_logits_computation(forward_batch)
         and not indexer.dsa_enable_prefill_cp
@@ -117,6 +121,7 @@ def pcg_dsa_indexer_prefill_split(
             metadata,
             topk_result,
             x=x,
+            fill_unwritten_topk=fill_unwritten_topk,
         )
         return
 
@@ -124,6 +129,9 @@ def pcg_dsa_indexer_prefill_split(
     # fused kernels, sliced to the unpadded count. Single stream: the split op is
     # captured, so the dual-stream overlap is disabled.
     if indexer.use_dsa_indexer_fusion and not in_cp:
+        pre_sliced_tp_split = indexer._resolve_pre_sliced_tp_split(
+            forward_batch, metadata, extend_num_tokens, topk_result=topk_result
+        )
         q_fp8, weights = indexer._fused_q_prepare_and_store(
             x,
             q_lora,
@@ -133,6 +141,11 @@ def pcg_dsa_indexer_prefill_split(
             act_quant,
             num_tokens=extend_num_tokens,
             enable_dual_stream=False,
+            q_row_slice=(
+                pre_sliced_tp_split.row_slice
+                if pre_sliced_tp_split is not None
+                else None
+            ),
         )
         indexer._get_topk_ragged(
             forward_batch,
@@ -142,6 +155,8 @@ def pcg_dsa_indexer_prefill_split(
             metadata,
             topk_result,
             x=x,
+            pre_sliced_tp_split=pre_sliced_tp_split,
+            fill_unwritten_topk=fill_unwritten_topk,
         )
         return
 
@@ -209,6 +224,7 @@ def pcg_dsa_indexer_prefill_split(
         metadata,
         topk_result,
         x=x,
+        fill_unwritten_topk=fill_unwritten_topk,
     )
     if is_interleave_extend(forward_batch):
         # Interleave BCG replays a bucket-sized local shard: the top-k rows

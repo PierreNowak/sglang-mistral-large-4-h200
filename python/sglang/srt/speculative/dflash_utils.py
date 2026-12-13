@@ -24,7 +24,7 @@ from sglang.srt.layers.sampling_renorm import (
 )
 from sglang.srt.managers.req import Req
 from sglang.srt.model_executor.runner_utils.pool import borrow_graph_pool
-from sglang.srt.runtime_context import get_schedule, get_spec
+from sglang.srt.runtime_context import get_exec, get_schedule, get_spec
 from sglang.srt.sampling.penalties import uses_penalty
 from sglang.srt.speculative.spec_utils import sample_simulated_acc_len
 from sglang.srt.utils import is_cuda, is_npu
@@ -39,6 +39,12 @@ if _is_cuda:
     from sglang.kernels.ops.speculative.dflash_simulated_accept import (
         dflash_simulated_accept,
     )
+    try:
+        from flashinfer.sampling import softmax as _flashinfer_softmax
+    except ImportError:
+        _flashinfer_softmax = None
+else:
+    _flashinfer_softmax = None
 
 DEFAULT_DFLASH_MASK_TOKEN = "<|MASK|>"
 _DFLASH_ATTENTION_MODES = frozenset({"gqa", "mha", "mla"})
@@ -1294,7 +1300,22 @@ def build_speculative_verify_target_probs(
             sparse_topk_applied = True
 
     if not sparse_topk_applied:
-        target_probs = F.softmax(next_token_logits / expanded_temperature, dim=-1)
+        if (
+            envs.SGLANG_ENABLE_ML4_DSPARK_SM90_OPTS.get()
+            and _flashinfer_softmax is not None
+            and next_token_logits.is_cuda
+            and next_token_logits.dtype == torch.float32
+            and expanded_temperature.dtype == torch.float32
+            and next_token_logits.ndim == 2
+            and next_token_logits.is_contiguous()
+            and not get_exec().deterministic.enable_deterministic_inference
+        ):
+            target_probs = _flashinfer_softmax(
+                next_token_logits,
+                temperature=expanded_temperature.reshape(-1).contiguous(),
+            )
+        else:
+            target_probs = F.softmax(next_token_logits / expanded_temperature, dim=-1)
         if need_top_p:
             target_probs = _dflash_top_p_renorm_prob(
                 target_probs,

@@ -60,8 +60,10 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_hip,
     _is_musa,
     _is_sail,
+    _maybe_carv2_mc_out_for_row_linear,
 )
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
 from sglang.srt.state_capturer.indexer_topk import (
     maybe_capture_indexer_topk,
 )
@@ -71,6 +73,60 @@ logger = logging.getLogger(__name__)
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 _ENABLE_DSA_Q8KV8_BORN_FP8_Q = envs.SGLANG_ENABLE_DSA_Q8KV8_BORN_FP8_Q.get()
 _ENABLE_DSA_Q8KV8_QPREP_OVERLAP = envs.SGLANG_ENABLE_DSA_Q8KV8_QPREP_OVERLAP.get()
+
+
+def _hopper_mla_bmm_enabled() -> bool:
+    return (
+        envs.SGLANG_ENABLE_SM90_GEMM_MICRO_OPTS.get()
+        and get_platform().is_sm90
+        and not get_exec().deterministic.enable_deterministic_inference
+        and not is_batch_invariant_mode_enabled()
+    )
+
+
+def _try_hopper_mla_bmm_kc(
+    q_nope: torch.Tensor,
+    w_kc: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    if not _hopper_mla_bmm_enabled() or torch.compiler.is_compiling():
+        return None
+    if q_nope.ndim != 3:
+        return None
+    from sglang.kernels.ops.gemm.hopper_mla_bmm_bf16 import (
+        can_use_hopper_mla_bmm_kc,
+        hopper_mla_bmm_kc,
+    )
+
+    max_m = 128 if q_nope.shape[2] == 64 else 16
+    if not can_use_hopper_mla_bmm_kc(q_nope, w_kc, max_m=max_m):
+        return None
+    if out is not None and (
+        out.dtype != torch.bfloat16
+        or out.stride(2) != 1
+        or out.data_ptr() % 4 != 0
+        or (out.shape[0] > 1 and out.stride(0) % 2 != 0)
+        or (out.shape[1] > 1 and out.stride(1) % 2 != 0)
+    ):
+        return None
+    return hopper_mla_bmm_kc(q_nope, w_kc, out=out)
+
+
+def _try_hopper_mla_bmm_vc(
+    attn_output: torch.Tensor,
+    w_vc: torch.Tensor,
+    out: Optional[torch.Tensor] = None,
+) -> Optional[torch.Tensor]:
+    if not _hopper_mla_bmm_enabled() or torch.compiler.is_compiling():
+        return None
+    from sglang.kernels.ops.gemm.hopper_mla_bmm_bf16 import (
+        can_use_hopper_mla_bmm_vc,
+        hopper_mla_bmm_vc,
+    )
+
+    if not can_use_hopper_mla_bmm_vc(attn_output, w_vc, max_m=8):
+        return None
+    return hopper_mla_bmm_vc(attn_output, w_vc, out=out)
 
 from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
@@ -164,7 +220,11 @@ def _finish_absorb_output(module, attn_bmm_output, attention_output_gate, topk_i
         attn_bmm_output = _apply_attention_output_gate(
             module, attn_bmm_output, attention_output_gate
         )
-    output, _ = module.o_proj(attn_bmm_output)
+    mc_out = _maybe_carv2_mc_out_for_row_linear(module.o_proj, attn_bmm_output)
+    if mc_out is not None:
+        output, _ = module.o_proj(attn_bmm_output, output_tensor=mc_out)
+    else:
+        output, _ = module.o_proj(attn_bmm_output)
     if module.next_skip_topk is None:
         return output
     return output, topk_indices if module.next_skip_topk else None
@@ -592,19 +652,23 @@ class DeepseekMLAForwardMixin:
                             ):
                                 # The raw-FP8 DSA route concats and casts q itself;
                                 # a bf16 [nope | rope] buffer adds a q_pe copy.
-                                q_nope_out_alt = torch.bmm(
-                                    q_nope.transpose(0, 1), w_kc
-                                ).transpose(0, 1)
+                                q_nope_out_alt = _try_hopper_mla_bmm_kc(q_nope, w_kc)
+                                if q_nope_out_alt is None:
+                                    q_nope_out_alt = torch.bmm(
+                                        q_nope.transpose(0, 1), w_kc
+                                    ).transpose(0, 1)
                             else:
                                 q_all = q_nope.new_empty(
                                     q_nope.shape[:2]
                                     + (self.kv_lora_rank + self.qk_rope_head_dim,)
                                 )
-                                torch.bmm(
-                                    q_nope.transpose(0, 1),
-                                    w_kc,
-                                    out=q_all.transpose(0, 1)[..., : self.kv_lora_rank],
-                                )
+                                q_nope_dst = q_all[..., : self.kv_lora_rank]
+                                if _try_hopper_mla_bmm_kc(q_nope, w_kc, out=q_nope_dst) is None:
+                                    torch.bmm(
+                                        q_nope.transpose(0, 1),
+                                        w_kc,
+                                        out=q_nope_dst.transpose(0, 1),
+                                    )
                                 q_all[..., self.kv_lora_rank :].copy_(q_pe)
                                 q_nope_out_alt = q_all[..., : self.kv_lora_rank]
                                 q_pe = q_all[..., self.kv_lora_rank :]
@@ -808,9 +872,15 @@ class DeepseekMLAForwardMixin:
                         torch.bfloat16,
                     )
             else:
-                q_nope_out = torch.bmm(q_nope.transpose(0, 1), self.w_kc)
-
-            q_nope_out = q_nope_out.transpose(0, 1)
+                q_nope_out = _try_hopper_mla_bmm_kc(q_nope, self.w_kc)
+                if q_nope_out is None:
+                    q_nope_out = torch.bmm(q_nope.transpose(0, 1), self.w_kc).transpose(
+                        0, 1
+                    )
+            if self.use_deep_gemm_bmm or (
+                self.w_kc.dtype == torch.float8_e4m3fn and not _is_sail
+            ):
+                q_nope_out = q_nope_out.transpose(0, 1)
             if _SGLANG_EXPERIMENTAL_LORA_OPTI:
                 from sglang.srt.lora.trtllm_lora_temp.deepseek_mla_correction import (
                     kv_b_lora_q_apply,
@@ -1242,18 +1312,20 @@ class DeepseekMLAForwardMixin:
             )
             attn_bmm_output = attn_bmm_output.transpose(0, 1).flatten(1, 2)
         else:
-            attn_bmm_output = torch.empty(
-                (attn_output.shape[0], self.num_local_heads * self.v_head_dim),
-                dtype=attn_output.dtype,
-                device=attn_output.device,
-            )
-            torch.bmm(
-                attn_output.transpose(0, 1),
-                self.w_vc,
-                out=attn_bmm_output.view(
-                    -1, self.num_local_heads, self.v_head_dim
-                ).transpose(0, 1),
-            )
+            attn_bmm_output = _try_hopper_mla_bmm_vc(attn_output, self.w_vc)
+            if attn_bmm_output is None:
+                attn_bmm_output = torch.empty(
+                    (attn_output.shape[0], self.num_local_heads * self.v_head_dim),
+                    dtype=attn_output.dtype,
+                    device=attn_output.device,
+                )
+                torch.bmm(
+                    attn_output.transpose(0, 1),
+                    self.w_vc,
+                    out=attn_bmm_output.view(
+                        -1, self.num_local_heads, self.v_head_dim
+                    ).transpose(0, 1),
+                )
         return attn_bmm_output
 
     def _fuse_rope_for_trtllm_mla(

@@ -1686,6 +1686,57 @@ class Fp8LinearMethod(LinearMethodBase):
             use_per_token_if_dynamic=self.use_per_token_if_dynamic,
         )
 
+    def apply_into(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        output: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Run FP8 linear into caller-owned ``output`` (RowParallelLinear's
+        ``output_tensor``). On the SM90 block-FP8 DeepGEMM path this writes
+        directly into ``output``; all other paths compute via ``apply()`` and
+        copy."""
+        if (
+            self.block_quant
+            and not self.use_marlin
+            and not self.use_npu_block_fp8
+            and not self.use_mxfp8
+            and not self.block_fp8_as_mxfp8
+            and not use_intel_amx_backend(layer)
+            and not getattr(layer, "small_m_w8a16", False)
+            and getattr(
+                self.w8a8_block_fp8_linear, "func", self.w8a8_block_fp8_linear
+            )
+            is deepgemm_w8a8_block_fp8_linear_with_fallback
+        ):
+            cached_weight = getattr(layer, "_block_fp8_bf16_weight", None)
+            extra_kwargs = (
+                {"weight_bf16": cached_weight} if cached_weight is not None else {}
+            )
+            if isinstance(x, tuple):
+                return self.w8a8_block_fp8_linear(
+                    input=x[0],
+                    weight=layer.weight,
+                    block_size=self.weight_block_size,
+                    weight_scale=layer.weight_scale_inv,
+                    input_scale=x[1],
+                    bias=bias,
+                    output=output,
+                    **extra_kwargs,
+                )
+            return self.w8a8_block_fp8_linear(
+                input=x,
+                weight=layer.weight,
+                block_size=self.weight_block_size,
+                weight_scale=layer.weight_scale_inv,
+                input_scale=None,
+                bias=bias,
+                output=output,
+                **extra_kwargs,
+            )
+        return output.copy_(self.apply(layer, x, bias))
+
 
 def _tp_refined_moe_block_sizes(
     *,
