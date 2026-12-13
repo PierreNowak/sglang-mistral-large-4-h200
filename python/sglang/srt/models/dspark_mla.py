@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from sglang.srt.configs.model_config import compute_mla_mscale_scaling
+from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
@@ -34,7 +35,7 @@ from sglang.srt.models.dflash import (
     _get_dflash_layer_attention_params,
 )
 from sglang.srt.models.dspark import DSparkDraftMixin, DSparkDraftModel
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, get_platform
 
 
 class MistralDSparkMLAAttention(nn.Module):
@@ -215,12 +216,27 @@ class MistralDSparkMLADraftModel(DFlashDraftModel):
                     "model parameter."
                 )
             module_name, _, attr = target.rpartition(".")
-            expected = _checkpoint_shape(modules.get(module_name), attr, shard, param)
-            if tuple(loaded_weight.shape) != expected:
-                raise ValueError(
-                    f"MLA DSpark draft weight {name!r} has shape "
-                    f"{tuple(loaded_weight.shape)}, expected {expected}."
+            if target == "fc.weight" and self.fc_tp_columns is not None:
+                expected = (
+                    int(self.config.hidden_size),
+                    int(self.num_context_features * self.config.hidden_size),
                 )
+                if tuple(loaded_weight.shape) != expected:
+                    raise ValueError(
+                        f"MLA DSpark draft weight {name!r} has shape "
+                        f"{tuple(loaded_weight.shape)}, expected {expected}."
+                    )
+                start, end = self.fc_tp_columns
+                loaded_weight = loaded_weight[start:end]
+            else:
+                expected = _checkpoint_shape(
+                    modules.get(module_name), attr, shard, param
+                )
+                if tuple(loaded_weight.shape) != expected:
+                    raise ValueError(
+                        f"MLA DSpark draft weight {name!r} has shape "
+                        f"{tuple(loaded_weight.shape)}, expected {expected}."
+                    )
             weight_loader = getattr(param, "weight_loader", default_weight_loader)
             if shard is None:
                 weight_loader(param, loaded_weight)
@@ -407,14 +423,26 @@ class MistralLarge4DSparkModel(MLADSparkModel):
     soft cap before the Markov bias is added.
     """
 
+    # Opt-in via SGLANG_OPT_DFLASH_TP_AUX_FC=1 (checked in _resolve_fc_tp_columns).
+    supports_fc_tp_split = True
+
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
         super().__init__(config, quant_config=quant_config, prefix=prefix)
+        if self.fc_tp_columns is not None:
+            # TP-split fc all-reduces/gathers across TP ranks, so it must never
+            # run on rank-local rows before the target's SP gather.
+            self.supports_pre_gather_target_hidden_projection = False
         hidden_size = int(config.hidden_size)
         mask_shape = (hidden_size,)
         if config.dspark_draft_input == "position_specific":
             mask_shape = (int(config.dspark_block_size) - 1, hidden_size)
         self.mask_embedding = nn.Parameter(torch.empty(mask_shape), requires_grad=False)
         self.final_logit_softcapping = config.softmax_tanh_gating
+        self._vocab_parallel_softcap = (
+            envs.SGLANG_ENABLE_ML4_DSPARK_SM90_OPTS.get() and get_platform().is_sm90
+        )
+        if self._vocab_parallel_softcap:
+            self.supports_vocab_parallel_draft_logits = True
         rotary_emb = _plain_yarn_rope(config)
         for layer in self.layers:
             layer.self_attn.rotary_emb = rotary_emb
@@ -443,13 +471,24 @@ class MistralLarge4DSparkModel(MLADSparkModel):
             input_ids, positions, forward_batch, input_embeds=input_embeds, **kwargs
         )
 
+    def _transform_local_base_logits(
+        self, local_logits: torch.Tensor
+    ) -> torch.Tensor:
+        # Elementwise tanh softcap commutes with all-gather, so apply it on the
+        # local V/TP slice before any gather or sharded markov bias addition.
+        cap = self.final_logit_softcapping
+        if self._vocab_parallel_softcap and cap:
+            return torch.tanh(local_logits / cap) * cap
+        return local_logits
+
     def compute_base_logits(
         self, hidden: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         base_logits, confidence_features = super().compute_base_logits(hidden)
-        cap = self.final_logit_softcapping
-        if cap:
-            base_logits = torch.tanh(base_logits / cap) * cap
+        if not self._vocab_parallel_softcap:
+            cap = self.final_logit_softcapping
+            if cap:
+                base_logits = torch.tanh(base_logits / cap) * cap
         return base_logits, confidence_features
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):

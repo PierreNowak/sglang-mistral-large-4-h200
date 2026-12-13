@@ -2904,6 +2904,10 @@ class Envs:
     # SM90 small-M Hopper MLA BMM, expanded tiny_gemm, fused FP8 block-GEMV quant,
     # and single-launch 1-group softmax moe_fused_gate. Disabled under deterministic mode.
     SGLANG_ENABLE_SM90_GEMM_MICRO_OPTS = EnvBool(True)
+    # Mistral Large 4 & DSpark SM90 runtime optimizations (fused SSMax, static zeros,
+    # alt-stream overlap, FA3 draft metadata glue, vocab-parallel FP8 LM head, fused
+    # verify softmax, and model-scoped SM90 defaults).
+    SGLANG_ENABLE_ML4_DSPARK_SM90_OPTS = EnvBool(True)
 
     # ===================================================================
     # Symmetric memory

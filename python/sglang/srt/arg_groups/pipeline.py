@@ -173,9 +173,13 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     # Resolve checkpoint/hardware defaults after explicit quantization opt-outs,
     # but before GPU memory sizing and the generic backend defaults consume them.
+    from sglang.srt.arg_groups.mistral_large_4_hook import (
+        apply_mistral_large_4_env_defaults,
+    )
     from sglang.srt.arg_groups.muse_spark_hook import apply_muse_spark_env_defaults
 
     apply_muse_spark_env_defaults(server_args)
+    apply_mistral_large_4_env_defaults(server_args)
 
     from sglang.srt.arg_groups.kv_cache_hook import (
         handle_cache_compatibility,

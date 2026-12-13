@@ -46,6 +46,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
 )
+from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.model_loader.weight_utils import sharded_weight_loader
 from sglang.srt.models.deepseek_common.utils import (
     _get_llama_4_scaling,
@@ -128,6 +129,58 @@ class IdentityRotaryEmbedding(nn.Module):
         return query, key
 
 
+class _StaticZeroPool:
+    """Reusable zero buffers eliminating per-step ``new_zeros`` memsets.
+
+    Maintains two disjoint pools per ``(device, dtype)``:
+    - ``read_only=True``: strictly immutable zeros (NoPE ``q_pe``/``k_pe``,
+      NoPE KV-consumer ``latent_cache``).
+    - ``read_only=False``: separate zero-initialized scratch for RoPE
+      KV-consumer ``latent_cache``, whose tail ``k_pe`` slice is mutated
+      in-place by ``rotary_emb`` (writing ``+-0.0``) and never read by
+      attention or stored to the KV cache.
+    """
+
+    # Cap persistent cache at 32M elements (64 MB in bf16) per pool so a
+    # one-off huge prefill never permanently pins excessive VRAM.
+    _MAX_CACHED_ELEMS = 32 * 1024 * 1024
+
+    def __init__(self) -> None:
+        self._ro_buffers: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+        self._rw_scratch_buffers: dict[
+            tuple[torch.device, torch.dtype], torch.Tensor
+        ] = {}
+        # Pin any buffer whose data_ptr() was observed during CUDA graph
+        # capture so later eager buffer growth never frees a graph-baked tensor.
+        self._graph_pinned: dict[int, torch.Tensor] = {}
+
+    def get(
+        self,
+        like: torch.Tensor,
+        shape: tuple[int, ...],
+        *,
+        read_only: bool,
+    ) -> torch.Tensor:
+        numel = math.prod(shape)
+        if numel == 0:
+            return like.new_empty(shape)
+        if not like.is_cuda or numel > self._MAX_CACHED_ELEMS:
+            return like.new_zeros(shape)
+        store = self._ro_buffers if read_only else self._rw_scratch_buffers
+        key = (like.device, like.dtype)
+        capturing = torch.cuda.is_current_stream_capturing()
+        buf = store.get(key)
+        if buf is None or buf.numel() < numel:
+            # Never store a graph-pool allocation in the persistent cache.
+            if capturing:
+                return like.new_zeros(shape)
+            buf = torch.zeros(numel, dtype=like.dtype, device=like.device)
+            store[key] = buf
+        elif capturing:
+            self._graph_pinned[id(buf)] = buf
+        return buf[:numel].view(shape)
+
+
 class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
     def __init__(
         self,
@@ -170,6 +223,22 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
         if config.ssmax_scaling:
             self.ssmax_scaling_s = self._sharded_head_param()
             self.ssmax_scaling_b = self._sharded_head_param()
+        self._fused_ssmax_fn = None
+        if (
+            self.ssmax_scaling_s is not None
+            and not is_hip()
+            and envs.SGLANG_ENABLE_ML4_DSPARK_SM90_OPTS.get()
+        ):
+            from sglang.kernels.ops.attention.ssmax import fused_ssmax
+
+            self._fused_ssmax_fn = fused_ssmax
+        self._use_static_zeros = envs.SGLANG_ENABLE_ML4_DSPARK_SM90_OPTS.get()
+        self._use_alt_stream_overlap = envs.SGLANG_ENABLE_ML4_DSPARK_SM90_OPTS.get()
+        # forward_mla.py:970 mutates q_pe in-place only if llama_4_scaling is active.
+        self._static_zeros_q_pe_safe = getattr(config, "llama_4_scaling", None) is None
+        self._static_zero_pool: Optional[_StaticZeroPool] = (
+            _StaticZeroPool() if self._use_static_zeros else None
+        )
         if self.indexer is not None:
             self.indexer.q_input_norm = LayerNorm(
                 self.hidden_size,
@@ -237,6 +306,15 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
     def _apply_ssmax(self, q: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         if self.ssmax_scaling_s is None:
             return q
+        if self._fused_ssmax_fn is not None:
+            return self._fused_ssmax_fn(
+                q,
+                positions,
+                self.ssmax_scaling_s,
+                self.ssmax_scaling_b,
+                in_place=True,
+                cast_factor_to_input_dtype=True,
+            )
         factor = (
             torch.log1p(positions.to(torch.float32)).unsqueeze(-1)
             * self.ssmax_scaling_s
@@ -260,6 +338,12 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             device = hidden_states[0].device
             latent_cache = torch.zeros(
                 (rows, latent_dim), dtype=like_dtype, device=device
+            )
+        elif self._static_zero_pool is not None:
+            latent_cache = self._static_zero_pool.get(
+                hidden_states,
+                (hidden_states.shape[0], latent_dim),
+                read_only=not self.has_rope,
             )
         else:
             latent_cache = hidden_states.new_zeros(
@@ -301,6 +385,75 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
         q_replicate_active: bool,
         prev_topk_indices: Optional[torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        if (
+            self._use_alt_stream_overlap
+            and self.alt_stream is not None
+            and not is_hip()
+            and not isinstance(hidden_states, tuple)
+            and hidden_states.is_cuda
+            and hidden_states.shape[0] > 0
+            and self.use_dsa
+            and self.indexer is not None
+            and self.should_run_indexer(prev_topk_indices)
+            and get_is_capture_mode()
+            and not is_in_breakable_cuda_graph()
+            and forward_batch.attn_cp_metadata is None
+            and (
+                forward_batch.forward_mode.is_decode_or_idle()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+        ):
+            current_stream = torch.cuda.current_stream()
+            capturing = torch.cuda.is_current_stream_capturing()
+            self.alt_stream.wait_stream(current_stream)
+            if not capturing:
+                hidden_states.record_stream(self.alt_stream)
+                if self.ssmax_scaling_s is not None:
+                    positions.record_stream(self.alt_stream)
+            topk_indices = self._select_topk(
+                positions, hidden_states, forward_batch, prev_topk_indices
+            )
+            # Issued after the indexer so the join stays on the main lane at
+            # graph replay and never nests alt_stream inside the indexer's own
+            # alt_stream stages; on GPU, q_proj + SSMax + kv_a overlap with
+            # paged MQA logits + topk (or the full indexer when dual-stream is
+            # off inside the indexer).
+            q_pre_quant = hidden_states.__dict__.pop("_sm90_fp8_pre_quant", None)
+            q_in = (
+                q_pre_quant
+                if (
+                    q_pre_quant is not None
+                    and not q_replicate_active
+                    and isinstance(q_pre_quant, tuple)
+                    and len(q_pre_quant) == 2
+                    and q_pre_quant[0].shape[0] == hidden_states.shape[0]
+                )
+                else hidden_states
+            )
+            if q_in is not hidden_states and not capturing:
+                q_in[0].record_stream(self.alt_stream)
+                q_in[1].record_stream(self.alt_stream)
+            with torch.cuda.stream(self.alt_stream):
+                q = self.q_proj(q_in)[0].view(
+                    -1, self.num_local_heads, self.qk_head_dim
+                )
+                # SSMax is a per-token, per-head scalar, so it commutes with RoPE.
+                q = self._apply_ssmax(q, positions)
+                if self.save_kv_cache:
+                    latent_cache = self._project_kv_a(hidden_states)
+                    k_nope = self.kv_a_layernorm(latent_cache[..., : self.kv_lora_rank])
+            current_stream.wait_stream(self.alt_stream)
+            if not capturing:
+                q.record_stream(current_stream)
+                if self.save_kv_cache:
+                    latent_cache.record_stream(current_stream)
+                    k_nope.record_stream(current_stream)
+            if not self.save_kv_cache:
+                latent_cache, k_nope = self._make_consumer_latent_placeholder(
+                    hidden_states
+                )
+            return q, latent_cache, k_nope.unsqueeze(1), topk_indices
+
         if isinstance(hidden_states, tuple):
             assert (
                 not self.save_kv_cache
@@ -401,6 +554,20 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         if self.has_rope:
             return super()._split_q_nope_pe(q, latent_cache)
+        if self._static_zero_pool is not None:
+            q_pe = (
+                self._static_zero_pool.get(
+                    q, (*q.shape[:-1], self.qk_rope_head_dim), read_only=True
+                )
+                if self._static_zeros_q_pe_safe
+                else q.new_zeros(*q.shape[:-1], self.qk_rope_head_dim)
+            )
+            k_pe = self._static_zero_pool.get(
+                latent_cache,
+                (latent_cache.shape[0], 1, self.qk_rope_head_dim),
+                read_only=True,
+            )
+            return q, q_pe, k_pe
         q_pe = q.new_zeros(*q.shape[:-1], self.qk_rope_head_dim)
         k_pe = latent_cache.new_zeros(latent_cache.shape[0], 1, self.qk_rope_head_dim)
         return q, q_pe, k_pe
@@ -474,6 +641,10 @@ class MistralLarge4Model(DeepseekV2Model):
             )
         self._share_provider_attention()
         self._skip_rope_on_nope_indexers()
+        if envs.SGLANG_ENABLE_ML4_DSPARK_SM90_OPTS.get():
+            shared_zero_pool = _StaticZeroPool()
+            for attn in self.local_attention_layers():
+                attn._static_zero_pool = shared_zero_pool
         if (
             envs.SGLANG_ENABLE_SM90_DSA_FAST_PATH.get()
             and get_platform().is_sm90

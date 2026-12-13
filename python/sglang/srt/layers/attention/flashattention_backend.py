@@ -23,6 +23,7 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 )
 from sglang.kernels.ops.attention.utils import assert_buffer_fits
 from sglang.srt.configs.model_config import AttentionArch
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
 )
@@ -69,10 +70,12 @@ from sglang.srt.runtime_context import (
 from sglang.srt.speculative.eagle_utils import per_step_draft_out_cache_loc
 from sglang.srt.speculative.ragged_verify import (
     RaggedVerifyLayout,
+    RaggedVerifyMode,
     build_ragged_target_verify_geometry,
+    read_ragged_verify_mode,
 )
 from sglang.srt.speculative.spec_info import SpecInput
-from sglang.srt.utils import get_compiler_backend
+from sglang.srt.utils import get_compiler_backend, is_cuda
 from sglang.srt.utils.device import get_device_capability
 
 if TYPE_CHECKING:
@@ -286,6 +289,9 @@ class FlashAttentionBackend(AttentionBackend):
         # The worker fetches the tree-mask scratch from the target backend
         # only; draft-side instances must not allocate it.
         self.is_draft_runner = model_runner.is_draft_worker
+        self.is_dspark_draft = (
+            model_runner.is_draft_worker and model_runner.spec_algorithm.is_dspark()
+        )
 
         self.use_sliding_window_kv_pool = self.kv_layers.routes_to(
             IdSpaceKind.SLIDING_WINDOW
@@ -1189,6 +1195,58 @@ class FlashAttentionBackend(AttentionBackend):
     def requires_eager_metadata(self) -> bool:
         # The DCP fill grid depends on the live host sequence lengths.
         return self._use_mla_dcp()
+
+    _fa3_draft_metadata_glue_opt_in = True
+
+    def glue_draft_metadata(self) -> str:
+        # DSpark draft TARGET_VERIFY (topk <= 1, static FA3) metadata prep in
+        # _apply_cuda_graph_metadata runs only device-side ops on runner static
+        # slots and preallocated backend buffers (normal_decode_set_metadata +
+        # optional DFlashDraftKVRing ops).
+        if not envs.SGLANG_ENABLE_ML4_DSPARK_SM90_OPTS.get():
+            return "SGLANG_ENABLE_ML4_DSPARK_SM90_OPTS is off"
+        for bad, why in (
+            (type(self) is not FlashAttentionBackend, "FlashAttentionBackend subclass"),
+            (
+                not is_cuda() or torch.device(self.device).type != "cuda",
+                "non-CUDA platform",
+            ),
+            (not self.is_dspark_draft, "not the DSpark draft runner"),
+            (
+                self.fa_impl_ver != 3 or self.fa3_upgrades_to_fa4,
+                "non-FA3 implementation",
+            ),
+            (self.use_mla, "MLA attention"),
+            (self.topk > 1, "topk > 1"),
+            (self.needs_cpu_seq_lens, "host sequence lengths"),
+            (self.requires_eager_metadata, "backend requires eager metadata"),
+            (self.attn_cp_size != 1, "context parallelism"),
+            (self.is_encoder_decoder, "encoder-decoder model"),
+            (
+                self.use_sliding_window_kv_pool or self.is_prefill_aware_swa,
+                "sliding window KV pool",
+            ),
+            (self.local_attn_builder is not None, "local attention"),
+            (
+                self.runner_ids.reads_are_translated or self.runner_ids.is_translating,
+                "translated unified KV pool",
+            ),
+            (
+                read_ragged_verify_mode() is not RaggedVerifyMode.STATIC,
+                "non-static ragged verify mode",
+            ),
+            (
+                self.speculative_num_draft_tokens is None,
+                "missing speculative_num_draft_tokens",
+            ),
+            (
+                getattr(self.token_to_kv_pool, "request_window", None) is not None,
+                "a request window",
+            ),
+        ):
+            if bad:
+                return why
+        return ""
 
     def _fill_mla_dcp_decode_page_table(
         self, page_table, req_pool_indices, local_seq_lens
