@@ -73,6 +73,7 @@ from sglang.srt.runtime_context import (
     get_forward,
     get_lora,
     get_parallel,
+    get_platform,
     get_server_args,
 )
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
@@ -3111,18 +3112,65 @@ def select_experts(
         assert topk_group is not None
         assert num_expert_group is not None
         if correction_bias is None:
-            topk_weights, topk_ids = grouped_topk(
-                hidden_states=hidden_states,
-                gating_output=router_logits,
-                topk=top_k_for_gate,
-                renormalize=renormalize,
-                num_expert_group=num_expert_group,
-                topk_group=topk_group,
-                num_fused_shared_experts=num_shared_topk_slots_for_gate,
-                routed_scaling_factor=routed_scaling_factor,
-                apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
-                scoring_func=scoring_func,
-            )
+            if (
+                envs.SGLANG_ENABLE_SM90_GEMM_MICRO_OPTS.get()
+                and get_platform().is_sm90
+                and not get_exec().deterministic.enable_deterministic_inference
+                and not is_batch_invariant_mode_enabled()
+                and _is_cuda
+                and not _use_aiter
+                and not torch_native
+                and num_expert_group == 1
+                and topk_group == 1
+                and scoring_func == "softmax"
+                and num_shared_topk_slots_for_gate in (0, 1)
+                and (
+                    num_shared_topk_slots_for_gate == 0
+                    or routed_scaling_factor is not None
+                )
+                and router_logits.is_cuda
+                and router_logits.is_contiguous()
+                and router_logits.ndim == 2
+                and router_logits.dtype
+                in (torch.float32, torch.float16, torch.bfloat16)
+                and router_logits.shape[1] <= 512
+            ):
+                from sglang.kernels.ops.moe.moe_fused_gate import (
+                    moe_fused_gate as _jit_moe_fused_gate,
+                )
+
+                topk_weights, topk_ids = _jit_moe_fused_gate(
+                    router_logits,
+                    None,
+                    top_k_for_gate,
+                    scoring_func="softmax",
+                    num_fused_shared_experts=num_shared_topk_slots_for_gate,
+                    renormalize=renormalize,
+                    routed_scaling_factor=(
+                        1.0
+                        if routed_scaling_factor is None
+                        else float(routed_scaling_factor)
+                    ),
+                    apply_routed_scaling_factor_on_output=bool(
+                        apply_routed_scaling_factor_on_output
+                    ),
+                    num_expert_group=1,
+                    topk_group=1,
+                    renormalize_epsilon=_RENORMALIZE_SUM_EPSILON,
+                )
+            else:
+                topk_weights, topk_ids = grouped_topk(
+                    hidden_states=hidden_states,
+                    gating_output=router_logits,
+                    topk=top_k_for_gate,
+                    renormalize=renormalize,
+                    num_expert_group=num_expert_group,
+                    topk_group=topk_group,
+                    num_fused_shared_experts=num_shared_topk_slots_for_gate,
+                    routed_scaling_factor=routed_scaling_factor,
+                    apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
+                    scoring_func=scoring_func,
+                )
         else:
             from sglang.srt.layers.moe import route_quant_handoff
 

@@ -16,6 +16,7 @@ from sglang.kernels.ops.gemm.fp8_kernel import (
 )
 from sglang.kernels.ops.gemm.hopper_fp8_block_gemv import (
     hopper_fp8_block_gemv,
+    hopper_fp8_block_gemv_bf16,
     use_hopper_fp8_block_gemv,
     use_hopper_fp8_block_gemv_side,
 )
@@ -1838,8 +1839,31 @@ def _ue8m0_deepgemm_skips_block32(
     return input_scale is not None or not getattr(weight_scale, "power_of_two", False)
 
 
+def _is_deterministic_inference() -> bool:
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+    if is_batch_invariant_mode_enabled():
+        return True
+    try:
+        return bool(get_exec().deterministic.enable_deterministic_inference)
+    except ValueError:
+        return False
+
+
+def _fp8_block_gemv_fused_quant_enabled() -> bool:
+    return (
+        envs.SGLANG_ENABLE_SM90_GEMM_MICRO_OPTS.get()
+        and get_platform().is_sm90
+        and not _is_deterministic_inference()
+    )
+
+
 def _fp8_block_gemv_enabled() -> bool:
-    return envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get() and get_platform().is_sm90
+    return (
+        envs.SGLANG_ENABLE_FP8_BLOCK_GEMV.get()
+        and get_platform().is_sm90
+        and not _is_deterministic_inference()
+    )
 
 
 def _use_fp8_block_gemv(
@@ -2017,6 +2041,29 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
     if input_scale is None and _use_fp8_block_gemv(
         input_2d, weight, weight_scale, block_size
     ):
+        m_rows, k_cols = input_2d.shape
+        if (
+            _fp8_block_gemv_fused_quant_enabled()
+            and input_2d.dtype == torch.bfloat16
+            and input_2d.data_ptr() % 16 == 0
+            and (
+                m_rows == 1
+                or (k_cols <= 1024 and m_rows <= 4)
+                or (k_cols <= 512 and m_rows <= 16)
+            )
+        ):
+            result = hopper_fp8_block_gemv_bf16(
+                input_2d,
+                weight,
+                weight_scale,
+                out=gemm_out,
+                scale_ue8m0=act_scale_ue8m0,
+            )
+            if bias is not None:
+                result += bias
+            if direct:
+                return output
+            return _finish(result.view(*input.shape[:-1], weight.shape[0]))
         q_input, x_scale = sglang_per_token_group_quant_fp8(
             input_2d, block_size[1], scale_ue8m0=act_scale_ue8m0
         )
