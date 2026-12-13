@@ -954,8 +954,38 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
 
 
 class HiCacheFile(HiCacheStorage):
+    # Each rank keys its own MHA draft / draft-SWA sidecars with
+    # tp_config_suffix, so HybridCacheController backs them up on every rank
+    # even when primary MLA KV is replicated.
+    rank_keyed_mha_drafts = True
+
+    @staticmethod
+    def _format_tp_config_suffix(
+        storage_config: HiCacheStorageConfig, tp_rank: int
+    ) -> str:
+        model_name = storage_config.model_name
+        model_name = "-".join(model_name.split("/")) if model_name else ""
+        shard_suffix = ""
+        if storage_config.pp_size > 1:
+            shard_suffix += f"_{storage_config.pp_size}_{storage_config.pp_rank}"
+        # Under NSA context parallel each CP rank holds a disjoint slice of
+        # every page, so give each rank its own file key to avoid a cross-rank
+        # write race.
+        if storage_config.attn_cp_size > 1:
+            shard_suffix += (
+                f"_cp{storage_config.attn_cp_rank}_{storage_config.attn_cp_size}"
+            )
+        suffix = f"_{model_name}_{tp_rank}_{storage_config.tp_size}{shard_suffix}"
+        if storage_config.dcp_size > 1:
+            suffix += (
+                f"_tp{storage_config.tp_size}_dcp{storage_config.dcp_rank}_{storage_config.dcp_size}"
+                f"_page{storage_config.logical_page_size}"
+            )
+        return suffix
+
     def _init_config_suffix(self, storage_config: HiCacheStorageConfig) -> None:
         """Derive the per-deployment key suffix from the storage config."""
+        self._rank_sharded_pools: Set[str] = {PoolName.MAMBA.value}
         self._unified_suffixes = None
         self._unified_chunk_sizes = {}
         self._unified_chunk_spans = storage_config.unified_chunk_spans
@@ -1147,6 +1177,19 @@ class HiCacheFile(HiCacheStorage):
             )
         super().register_mem_pool_host(mem_pool_host)
 
+    def _record_rank_sharded_pool(
+        self, host_pool: HostKVCache, host_pool_name
+    ) -> None:
+        pool_name = str(host_pool_name)
+        if pool_name == PoolName.MAMBA.value:
+            self._rank_sharded_pools.add(pool_name)
+            return
+        if pool_name in (PoolName.DRAFT.value, PoolName.DRAFT_SWA.value):
+            from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
+
+            if isinstance(host_pool, MHATokenToKVPoolHost):
+                self._rank_sharded_pools.add(pool_name)
+
     def register_mem_host_pool_v2(self, host_pool: HostKVCache, host_pool_name):
         if self._unified_pool_plans is not None:
             self._validate_pool_page_bytes(
@@ -1161,6 +1204,7 @@ class HiCacheFile(HiCacheStorage):
                 self._validate_unified_page_bytes(
                     host_pool.page_unified_layout.bytes_per_page
                 )
+        self._record_rank_sharded_pool(host_pool, host_pool_name)
         super().register_mem_host_pool_v2(host_pool, host_pool_name)
 
     def _validate_pool_page_bytes(self, name: str, page: torch.Tensor) -> None:
@@ -1191,8 +1235,10 @@ class HiCacheFile(HiCacheStorage):
         ]
 
     def _get_suffixed_key(self, key: str) -> str:
-        # Mamba state is TP-sharded even when the model's MLA KV is replicated.
-        if key.endswith(f".{PoolName.MAMBA.value}"):
+        # Rank-sharded sidecar pools (Mamba state, MHA draft/draft-SWA) are
+        # TP-sharded even when the model's MLA KV is replicated.
+        _, dot, pool_name = key.rpartition(".")
+        if dot and pool_name in self._rank_sharded_pools:
             return key + self.tp_config_suffix
         return key + self.config_suffix
 
