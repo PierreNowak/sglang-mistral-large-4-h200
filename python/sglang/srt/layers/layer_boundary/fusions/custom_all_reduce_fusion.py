@@ -14,6 +14,7 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.communication import ar_fusion
 from sglang.srt.layers.layer_boundary import (
     FfnInputFusion,
@@ -32,7 +33,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     is_in_breakable_cuda_graph,
 )
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
 
 
 def _bf16_norm_gamma(norm: torch.nn.Module) -> Optional[torch.Tensor]:
@@ -115,23 +116,60 @@ class CustomAllReduceFusion:
             residual = residual + post_residual_addition
         return self._run_finalize(owed, residual, gamma, plan.norm.variance_epsilon)
 
+    def _should_fuse_fp8_quant(self, plan, m: int) -> bool:
+        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+        if (
+            not envs.SGLANG_ENABLE_SM90_COMM_NORM_FUSION.get()
+            or not get_platform().is_sm90
+            or get_exec().deterministic.enable_deterministic_inference
+            or is_batch_invariant_mode_enabled()
+            or m <= 8
+            or self.hidden_size != 6144
+            or not getattr(plan.norm, "_enable_sm90_fp8_pre_quant", False)
+            or torch.compiler.is_compiling()
+        ):
+            return False
+        consumer = getattr(plan.norm, "_sm90_fp8_pre_quant_consumer", None)
+        if consumer is not None:
+            from sglang.srt.models.deepseek_common.utils import (
+                supports_sm90_deepgemm_block128_fp8,
+            )
+
+            if not supports_sm90_deepgemm_block128_fp8(consumer):
+                return False
+        return True
+
     def _all_reduce_add_norm(
         self, plan, owed, residual, forward_batch, post_residual_addition
     ):
         if not isinstance(owed, UnreducedOutput) or owed.group is None:
             return None
         gamma = _bf16_norm_gamma(plan.norm)
+        m = int(owed.partial.shape[0])
         if (
             gamma is None
             or residual is None
             or residual.dtype != torch.bfloat16
             or owed.partial.dtype != torch.bfloat16
             or owed.group.ranks != get_parallel().tp_group.ranks
-            or not self._eligible(plan, forward_batch, int(owed.partial.shape[0]))
+            or not self._eligible(plan, forward_batch, m)
         ):
             return None
         if post_residual_addition is not None:
             residual = residual + post_residual_addition
+        if self._should_fuse_fp8_quant(plan, m):
+            out, res_out, out_fp8, out_scale = (
+                ar_fusion.all_reduce_residual_norm_fp8_quant(
+                    world_size=get_parallel().tp_size,
+                    partial=owed.partial,
+                    residual=residual,
+                    norm_weight=gamma,
+                    eps=plan.norm.variance_epsilon,
+                )
+            )
+            out.__dict__["_sm90_fp8_pre_quant"] = (out_fp8, out_scale)
+            return out, res_out
         return ar_fusion.all_reduce_residual_norm(
             world_size=get_parallel().tp_size,
             partial=owed.partial,
@@ -142,14 +180,27 @@ class CustomAllReduceFusion:
 
     def _ffn_input_add_norm(self, plan, hidden_states, residual, forward_batch):
         gamma = _bf16_norm_gamma(plan.norm)
+        m = int(hidden_states.shape[0])
         if (
             gamma is None
             or residual is None
             or residual.dtype != torch.bfloat16
             or hidden_states.dtype != torch.bfloat16
-            or not self._eligible(plan, forward_batch, int(hidden_states.shape[0]))
+            or not self._eligible(plan, forward_batch, m)
         ):
             return None
+        if self._should_fuse_fp8_quant(plan, m):
+            out, res_out, out_fp8, out_scale = (
+                ar_fusion.all_reduce_residual_norm_fp8_quant(
+                    world_size=get_parallel().tp_size,
+                    partial=hidden_states,
+                    residual=residual,
+                    norm_weight=gamma,
+                    eps=plan.norm.variance_epsilon,
+                )
+            )
+            out.__dict__["_sm90_fp8_pre_quant"] = (out_fp8, out_scale)
+            return out, res_out
         return ar_fusion.all_reduce_residual_norm(
             world_size=get_parallel().tp_size,
             partial=hidden_states,
@@ -183,6 +234,7 @@ class CustomAllReduceFusion:
             and not is_in_breakable_cuda_graph()
             # The norm's reduction order changes with the launch geometry.
             and not is_batch_invariant_mode_enabled()
+            and not get_exec().deterministic.enable_deterministic_inference
             and not get_attn_tp_context().input_scattered
             and not get_exec().comm.enable_quant_communications
             and TokenAxis.ATTN_TP not in plan.fused_input_rows(forward_batch).sharded

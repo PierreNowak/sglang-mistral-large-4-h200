@@ -171,9 +171,10 @@ SGL_DEVICE void st_multimem_16B(const V& x, void* mc_addr, int64_t vec_offset) {
   static_assert(alignof(V) == 16 && sizeof(V) == 16);
   const auto val = *reinterpret_cast<const float4*>(&x);
   mc_addr = static_cast<uint8_t*>(mc_addr) + vec_offset * 16;
-  asm volatile("multimem.st.weak.global.v4.f32 [%4], {%0, %1, %2, %3};"
+  asm volatile("multimem.st.relaxed.sys.global.v4.f32 [%4], {%0, %1, %2, %3};"
                :
-               : "f"(val.x), "f"(val.y), "f"(val.z), "f"(val.w), "l"(mc_addr));
+               : "f"(val.x), "f"(val.y), "f"(val.z), "f"(val.w), "l"(mc_addr)
+               : "memory");
 #else
   assert(false && "multimem store is only supported on Hopper or later architecture");
 #endif

@@ -66,6 +66,7 @@ from sglang.srt.runtime_context import (
     get_flags,
     get_global_dwdp_manager,
     get_parallel,
+    get_platform,
     set_global_dwdp_manager,
 )
 from sglang.srt.utils import (
@@ -2929,6 +2930,18 @@ def initialize_model_parallel(
         rank_offset=rank_offset,
         max_world_size=max_world_size,
     )
+    if (
+        envs.SGLANG_ENABLE_SM90_COMM_NORM_FUSION.get()
+        and get_platform().is_sm90
+        and _TP.world_size > 1
+        and _TP.device_group is not None
+        and _TP.device is not None
+        and _TP.device.type == "cuda"
+        and not recovered_rank
+    ):
+        _tp_warmup_buf = torch.zeros(1, dtype=torch.bfloat16, device=_TP.device)
+        torch.distributed.all_reduce(_tp_warmup_buf, group=_TP.device_group)
+        torch.cuda.synchronize(_TP.device)
 
     # Build decode context-parallel groups inside each TP group only when DCP is enabled.
     global _DCP

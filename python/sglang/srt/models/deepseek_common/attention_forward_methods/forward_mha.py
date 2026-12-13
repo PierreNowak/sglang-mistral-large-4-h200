@@ -31,6 +31,7 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_mlu,
     _is_musa,
     _is_npu,
+    _maybe_carv2_mc_out_for_row_linear,
 )
 from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule
 from sglang.srt.utils import BumpAllocator, next_power_of_2
@@ -324,7 +325,11 @@ class DeepseekMHAForwardMixin:
         attn_output = attn_output.reshape(-1, self.num_local_heads * self.v_head_dim)
         if gate is not None:
             attn_output = self._apply_gated(attn_output, gate)
-        output, _ = self.o_proj(attn_output)
+        mc_out = _maybe_carv2_mc_out_for_row_linear(self.o_proj, attn_output)
+        if mc_out is not None:
+            output, _ = self.o_proj(attn_output, output_tensor=mc_out)
+        else:
+            output, _ = self.o_proj(attn_output)
         return output
 
     def forward_normal_chunked_kv_prepare(
@@ -388,7 +393,11 @@ class DeepseekMHAForwardMixin:
             attn_output = attn_output.reshape(
                 -1, self.num_local_heads * self.v_head_dim
             )
-            output, _ = self.o_proj(attn_output)
+            mc_out = _maybe_carv2_mc_out_for_row_linear(self.o_proj, attn_output)
+            if mc_out is not None:
+                output, _ = self.o_proj(attn_output, output_tensor=mc_out)
+            else:
+                output, _ = self.o_proj(attn_output)
             return output
 
         forward_batch.mha_return_lse = has_extend_prefix
@@ -410,7 +419,11 @@ class DeepseekMHAForwardMixin:
         attn_output = attn_output.reshape(-1, self.num_local_heads * self.v_head_dim)
         if gate is not None:
             attn_output = self._apply_gated(attn_output, gate)
-        output, _ = self.o_proj(attn_output)
+        mc_out = _maybe_carv2_mc_out_for_row_linear(self.o_proj, attn_output)
+        if mc_out is not None:
+            output, _ = self.o_proj(attn_output, output_tensor=mc_out)
+        else:
+            output, _ = self.o_proj(attn_output)
         return output
 
     def forward_normal_one_shot_prepare(

@@ -93,6 +93,56 @@ def all_reduce_residual_norm(
     return out, residual_out
 
 
+def all_reduce_residual_norm_fp8_quant(
+    comm: Communicator,
+    partial: torch.Tensor,
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    *,
+    cluster_size: int,
+    two_shot: bool,
+    residual_out: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``residual_out = bf16(allreduce(partial) + residual)``, ``out = rmsnorm(residual_out)``,
+    and ``(quantized, scales) = group128_fp8_quant(out)`` with TMA-aligned col-major FP32 scales.
+
+    :returns: ``(out, residual_out, quantized, scales)``; ``residual_out`` defaults to ``residual`` (updated in place).
+    """
+    num_tokens, hidden_size = partial.shape
+    out = torch.empty_like(partial)
+    residual_out = residual if residual_out is None else residual_out
+    quantized = torch.empty(
+        (num_tokens, hidden_size), dtype=torch.float8_e4m3fn, device=partial.device
+    )
+    aligned_m = (num_tokens + 3) // 4 * 4
+    scales_col = torch.empty(
+        (hidden_size // 128, aligned_m), dtype=torch.float32, device=partial.device
+    )
+    scales = scales_col.transpose(-1, -2)[:num_tokens, :]
+    if num_tokens == 0:
+        return out, residual_out, quantized, scales
+    _module(
+        "residual_rms_norm",
+        "all_reduce_residual_norm_fp8_quant",
+        comm.world_size,
+        hidden_size,
+        cluster_size,
+        two_shot,
+    ).run(
+        comm,
+        out,
+        partial,
+        residual,
+        residual_out,
+        norm_weight,
+        float(eps),
+        quantized,
+        scales_col,
+    )
+    return out, residual_out, quantized, scales
+
+
 def moe_finalize_all_reduce_residual_norm(
     comm: Communicator,
     gemm2_out: torch.Tensor,

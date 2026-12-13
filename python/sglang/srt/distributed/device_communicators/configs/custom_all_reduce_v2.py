@@ -353,8 +353,8 @@ def _sm90_configs(num_sm: int) -> dict[int, AllReduceConfig]:
         ),
         8: config(
             8,
-            graph=(64.00 * KB, 64.00 * KB, 32.00 * MB, Range(0, 64 * MB)),
-            eager=(64.00 * KB, 64.00 * KB, 16.00 * MB, Range(0, 64 * MB)),
+            graph=(64.00 * KB, 64.00 * KB, 32.00 * MB, Range(0, 128 * MB)),
+            eager=(64.00 * KB, 64.00 * KB, 16.00 * MB, Range(0, 128 * MB)),
             two_shot_push=2 * MB,
         ),
     }
