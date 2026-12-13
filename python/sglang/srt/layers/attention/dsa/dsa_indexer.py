@@ -563,6 +563,15 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             self.ssmax_scaling_b = nn.Parameter(
                 torch.empty(self.n_heads, dtype=torch.float32), requires_grad=False
             )
+        self._fused_ssmax_fn = None
+        if (
+            self.ssmax_scaling_s is not None
+            and _is_cuda
+            and envs.SGLANG_ENABLE_ML4_DSPARK_SM90_OPTS.get()
+        ):
+            from sglang.kernels.ops.attention.ssmax import fused_ssmax
+
+            self._fused_ssmax_fn = fused_ssmax
         # FlashIndexer's head-selection gate; _init_flashindexer_gate() builds both.
         self.linear_gate: Optional[nn.Linear] = None
         self.flashindexer_bias: Optional[nn.Parameter] = None
@@ -915,6 +924,15 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # positive (checked at load): relu(c * q.k) = c * relu(q.k) moves it onto the gate.
         if self.ssmax_scaling_s is None:
             return weights_raw
+        if self._fused_ssmax_fn is not None:
+            return self._fused_ssmax_fn(
+                weights_raw,
+                positions,
+                self.ssmax_scaling_s,
+                self.ssmax_scaling_b,
+                in_place=False,
+                cast_factor_to_input_dtype=False,
+            )
         factor = (
             torch.log1p(positions.to(torch.float32)).unsqueeze(-1)
             * self.ssmax_scaling_s

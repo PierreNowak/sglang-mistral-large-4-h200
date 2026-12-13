@@ -839,11 +839,23 @@ _DSPARK_LM_HEAD_DTYPE_PLATFORM_PROBES = {"fp8": "is_gfx95", "mxfp8": "is_blackwe
 
 
 def _resolve_dspark_lm_head_dtype(server_args: ServerArgs) -> None:
-    dtype = resolving_view(server_args).speculative_dspark_lm_head_dtype
+    cfg = resolving_view(server_args)
+    dtype = cfg.speculative_dspark_lm_head_dtype
     if dtype is None:
         return
+    platform = get_platform()
+    deterministic = (
+        cfg.enable_deterministic_inference or cfg.rl_on_policy_target is not None
+    )
+    if (
+        dtype == "fp8"
+        and platform.is_sm90
+        and envs.SGLANG_ENABLE_ML4_DSPARK_SM90_OPTS.get()
+        and not deterministic
+    ):
+        return
     probe = _DSPARK_LM_HEAD_DTYPE_PLATFORM_PROBES[dtype]
-    if not getattr(get_platform(), probe):
+    if not getattr(platform, probe):
         raise ValueError(
             f"--speculative-dspark-lm-head-dtype {dtype} is not supported on this "
             f"device (requires {probe.removeprefix('is_')})."

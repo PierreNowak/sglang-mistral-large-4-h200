@@ -26,7 +26,7 @@ from sglang.srt.layers.quantization.unquant import (
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, layer_window_locs
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.dflash import DFlashDraftModel, DFlashMLAAttention
-from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.runtime_context import get_exec, get_parallel, get_platform, get_spec
 from sglang.srt.speculative.dflash_utils import can_dflash_slice_qkv_weight
 from sglang.srt.speculative.dspark_components.dspark_config import (
     builds_confidence_head,
@@ -62,7 +62,24 @@ def _fp8_lm_head_matmul(hidden: torch.Tensor, lm_head: nn.Module) -> torch.Tenso
         w_fp8, w_scale = _fp8_quant_per_row(weight)  # [N,K], [N,1]
         lm_head._fp8_weight_cache = w_fp8
         lm_head._fp8_wscale_cache = w_scale
-    h_fp8, h_scale = _fp8_quant_per_row(hidden)  # [M,K], [M,1]
+    if (
+        envs.SGLANG_ENABLE_ML4_DSPARK_SM90_OPTS.get()
+        and get_platform().is_sm90
+        and not get_exec().deterministic.enable_deterministic_inference
+        and hidden.is_cuda
+        and hidden.ndim == 2
+        and hidden.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and hidden.shape[-1] % 4 == 0
+    ):
+        from sglang.kernels.ops.quantization.fp8_kernel import (
+            sglang_per_token_quant_fp8,
+        )
+
+        h_fp8, h_scale = sglang_per_token_quant_fp8(
+            hidden.contiguous(), dtype=_FP8_DTYPE
+        )
+    else:
+        h_fp8, h_scale = _fp8_quant_per_row(hidden)  # [M,K], [M,1]
     # a=[M,K] fp8, b=[K,N] fp8 (col-major via .t()); scale_a per-row [M,1],
     # scale_b per-col [1,N]. Output cast back to hidden dtype.
     return torch._scaled_mm(
@@ -152,7 +169,18 @@ def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.T
     weight = lm_head.weight
     dtype = get_spec().speculative_dspark_lm_head_dtype
     if dtype is not None and weight.is_floating_point() and hidden.shape[0] > 0:
-        if dtype == "fp8" and weight.shape[-1] % 16 == 0:
+        if (
+            dtype == "fp8"
+            and weight.shape[-1] % 16 == 0
+            and (
+                not get_platform().is_sm90
+                or (
+                    envs.SGLANG_ENABLE_ML4_DSPARK_SM90_OPTS.get()
+                    and not get_exec().deterministic.enable_deterministic_inference
+                    and weight.shape[0] % 16 == 0
+                )
+            )
+        ):
             return _fp8_lm_head_matmul(hidden, lm_head)
         if (
             dtype == "mxfp8"
@@ -293,7 +321,9 @@ class VanillaMarkov(BaseDSparkMarkovHead):
         return self.markov_w1(token_ids.long())
 
     def project_bias(self, latent_states: torch.Tensor) -> torch.Tensor:
-        return self.markov_w2(latent_states)
+        if self._w2_rows is None:
+            return self.markov_w2(latent_states)
+        return F.linear(latent_states, self.markov_w2.weight[self._w2_rows])
 
     def step_logits_dtype(self, base_dtype: torch.dtype) -> torch.dtype:
         # The bias comes out in the embedding's dtype.
@@ -656,10 +686,15 @@ class DSparkDraftMixin:
             or int(getattr(lm_head, "tp_size", 1)) <= 1
         ):
             return
-        if (
-            type(self.markov_head) is VanillaMarkov
-            and envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.get()
-        ):
+        shardable_markov = (
+            type(self.markov_head) in (VanillaMarkov, RNNHead)
+            if (
+                envs.SGLANG_ENABLE_ML4_DSPARK_SM90_OPTS.get()
+                and get_platform().is_sm90
+            )
+            else type(self.markov_head) is VanillaMarkov
+        )
+        if shardable_markov and envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.get():
             self.markov_head.configure_tp_shard(
                 lm_head=lm_head,
                 prefer_nvlink=envs.SGLANG_DSPARK_NVLINK_VOCAB_GATHER.get(),
@@ -675,6 +710,12 @@ class DSparkDraftMixin:
         # (the runner skips the eager input_embeds staging when the draft
         # model exposes forward_embed).
         return self.embed_tokens(input_ids)
+
+    def _transform_local_base_logits(
+        self, local_logits: torch.Tensor
+    ) -> torch.Tensor:
+        """Optional elementwise post-processing applied to local V/TP logits before gather."""
+        return local_logits
 
     def compute_base_logits(
         self, hidden: torch.Tensor
@@ -698,6 +739,7 @@ class DSparkDraftMixin:
         if self.logits_mup_width_multiplier:
             hidden = hidden / self.logits_mup_width_multiplier
         local_logits = project_through_lm_head(hidden, self.lm_head)
+        local_logits = self._transform_local_base_logits(local_logits)
         if self.markov_head.vocab_shard is not None:
             return local_logits, confidence_features
         if self._base_logits_gatherer is not None:

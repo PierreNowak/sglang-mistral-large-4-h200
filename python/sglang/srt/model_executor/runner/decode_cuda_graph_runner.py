@@ -1983,6 +1983,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         draft runner whose backend accepts it."""
         if not self.model_runner.is_draft_worker:
             return False
+        if getattr(self.attn_backend, "_fa3_draft_metadata_glue_opt_in", False) and (
+            not envs.SGLANG_ENABLE_ML4_DSPARK_SM90_OPTS.get()
+            or self.capture_forward_mode != ForwardMode.TARGET_VERIFY
+            or not self.model_runner.spec_algorithm.is_dspark()
+            or self.ragged_verify_mode
+        ):
+            return False
         why = self.attn_backend.glue_draft_metadata()
         if why:
             logger.info("Draft metadata glue graph off: %s.", why)
