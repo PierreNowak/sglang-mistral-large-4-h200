@@ -1497,6 +1497,25 @@ class DeepseekV2MoE(nn.Module):
         ):
             return self.forward_cpu(hidden_states)
         defer_shared = not self.experts.moe_runner_config.inplace
+        xdec_sm90_fused = (
+            envs.SGLANG_ENABLE_SM90_XDEC_MOE.get()
+            and get_platform().is_sm90
+            and not get_exec().deterministic.enable_deterministic_inference
+        )
+        fuse_xdec_shared = (
+            xdec_sm90_fused
+            and hidden_states.shape[0] > 0
+            and not self._shared_expert_tp1
+            and not self._fuse_shared_experts_inside_sbo
+            and not skip_shared_experts
+            and self.shared_experts is not None
+            and getattr(self.experts, "use_sm90_xdec_moe", False)
+            and not return_moe_output
+            and not leave_output_sum
+            and not is_in_tc_piecewise_cuda_graph()
+        )
+        if fuse_xdec_shared:
+            defer_shared = False
         # PoC (SGLANG_DP_SHARED_EXPERT_LOCAL): shared expert is computed on the LOCAL
         # hidden in the decoder layer (before the dp gather) and added after the
         # reduce_scatterv. When set, never compute/add it here (on the global buffer).
@@ -1573,6 +1592,34 @@ class DeepseekV2MoE(nn.Module):
                 topk_output,
                 pre_quant_input=pre_quant_input,
             )
+        elif fuse_xdec_shared and shared_output is not None:
+            if shared_output.data_ptr() != hidden_states.data_ptr():
+                # Accumulate routed output directly into shared_output
+                # (TMA cp.reduce.async.bulk in prefill, or in-place Combine
+                # residual add in decode).
+                self.experts._xdec_pending_residual = None
+                self.experts._xdec_pending_out = shared_output
+                self.experts._xdec_pending_out_accumulated = True
+            else:
+                self.experts._xdec_pending_residual = shared_output
+                self.experts._xdec_pending_out = None
+                self.experts._xdec_pending_out_accumulated = False
+            try:
+                final_hidden_states = self.experts(
+                    hidden_states,
+                    topk_output,
+                )
+                if (
+                    getattr(self.experts, "_xdec_pending_residual", None) is None
+                    and not getattr(
+                        self.experts, "_xdec_pending_out_accumulated", False
+                    )
+                ):
+                    shared_output = None
+            finally:
+                self.experts._xdec_pending_residual = None
+                self.experts._xdec_pending_out = None
+                self.experts._xdec_pending_out_accumulated = False
         else:
             final_hidden_states = self.experts(
                 hidden_states,
