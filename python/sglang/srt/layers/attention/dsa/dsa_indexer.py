@@ -165,6 +165,41 @@ if _is_cuda:
 else:
     pick_dsl_expand = None
 
+_FUSED_LN_FP8_QUANT_FN = None
+_FUSED_LN_FP8_QUANT_LOADED = False
+_WQB_PAD_BF16_BUFS: dict[torch.device, torch.Tensor] = {}
+
+
+def _get_fused_layernorm_fp8_quant_fn():
+    global _FUSED_LN_FP8_QUANT_FN, _FUSED_LN_FP8_QUANT_LOADED
+    if not _FUSED_LN_FP8_QUANT_LOADED:
+        _FUSED_LN_FP8_QUANT_LOADED = True
+        try:
+            from sglang.kernels.ops.layernorm.fast_bf16_norm_fp8_quant_jit import (
+                layernorm_fp8_quant,
+            )
+
+            _FUSED_LN_FP8_QUANT_FN = layernorm_fp8_quant
+        except ImportError:
+            _FUSED_LN_FP8_QUANT_FN = None
+    return _FUSED_LN_FP8_QUANT_FN
+
+
+def _get_wq_b_pad_bf16_buf(
+    device: torch.device, rows: int, cols: int, dtype: torch.dtype
+) -> torch.Tensor:
+    buf = _WQB_PAD_BF16_BUFS.get(device)
+    if (
+        buf is None
+        or buf.shape[0] < rows
+        or buf.shape[1] != cols
+        or buf.dtype != dtype
+    ):
+        # Zero-initialized once so trailing padded rows [M_local:rows] stay finite.
+        buf = torch.zeros((rows, cols), dtype=dtype, device=device)
+        _WQB_PAD_BF16_BUFS[device] = buf
+    return buf[:rows]
+
 _use_aiter = use_aiter()
 _is_fp8_fnuz = is_fp8_fnuz()
 _is_gfx95_supported = is_gfx95_supported()
@@ -1403,10 +1438,93 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         return act_quant(query, self.block_size, self.scale_fmt)
 
+    def _is_wq_b_sm90_block128_fp8(self, *, require_4096x6144: bool = False) -> bool:
+        if not (_is_cuda and get_platform().is_sm90):
+            return False
+        from sglang.srt.models.deepseek_common.utils import (
+            supports_sm90_deepgemm_block128_fp8,
+        )
+
+        if not supports_sm90_deepgemm_block128_fp8(self.wq_b):
+            return False
+        if require_4096x6144:
+            w = getattr(self.wq_b, "weight", None)
+            return (
+                w is not None
+                and self.sm_count == 132
+                and w.shape[0] == 4096
+                and w.shape[1] == 6144
+            )
+        return True
+
+    @staticmethod
+    def _wq_b_pad_target(m_local: int) -> Optional[int]:
+        """Return DeepGEMM row-padding target to avoid H200 (SM=132, N=4096, K=6144) tile cliffs.
+
+        Empirically verified on H200:
+          - [897, 1024]: 256x128 1-wave cliff (~100 us) -> pad to 1028 (128x144, ~55.6 us).
+          - [257, 320]:  64x80 2-wave cliff (~27 us)    -> pad to 324  (128x96, ~18.3 us).
+          - [513, 896]:  128x160 / 128x192 / 128x112 are already fast -> no padding.
+        """
+        if 897 <= m_local <= 1024:
+            return 1028
+        if 257 <= m_local <= 320:
+            return 324
+        return None
+
     def _norm_and_wq_b(self, q_in: torch.Tensor) -> torch.Tensor:
+        m_local = q_in.shape[0]
+        deterministic = get_exec().deterministic.enable_deterministic_inference
+        pad_target = (
+            self._wq_b_pad_target(m_local)
+            if (
+                envs.SGLANG_ENABLE_SM90_DSA_FAST_PATH.get()
+                and not deterministic
+                and q_in.dtype == torch.bfloat16
+                and self._is_wq_b_sm90_block128_fp8(require_4096x6144=True)
+            )
+            else None
+        )
+        # (a) Fused SM90 LayerNorm + group-128 FP8 quant (with optional pad_to_rows).
+        if (
+            envs.SGLANG_ENABLE_SM90_COMM_NORM_FUSION.get()
+            and not deterministic
+            and q_in.dtype == torch.bfloat16
+            and self._is_wq_b_sm90_block128_fp8(require_4096x6144=False)
+        ):
+            fused_ln_fp8 = _get_fused_layernorm_fp8_quant_fn()
+            q_norm = self.q_input_norm
+            if (
+                fused_ln_fp8 is not None
+                and getattr(q_norm, "elementwise_affine", False)
+                and getattr(q_norm, "use_bias", False)
+                and getattr(q_norm, "dtype", None) == torch.float32
+            ):
+                q_fp8, q_scale = fused_ln_fp8(
+                    q_in,
+                    q_norm.weight,
+                    q_norm.bias,
+                    q_norm.variance_epsilon,
+                    pad_to_rows=pad_target,
+                )
+                out = self.wq_b((q_fp8, q_scale))[0]
+                if out.shape[0] != m_local:
+                    out = out[:m_local]
+                return out.view(-1, self.n_heads, self.head_dim)
+        # (b) Fallback: pre-allocated BF16 pad buffer (pad_target, 6144) to avoid
+        # DeepGEMM tile cliffs on H200 (sm_count=132).
         if not q_in.is_contiguous():
             q_in = q_in.contiguous()
         q_normed = self.q_input_norm(q_in)
+        if pad_target is not None and not torch.cuda.is_current_stream_capturing():
+            pad_buf = _get_wq_b_pad_bf16_buf(
+                q_normed.device, pad_target, q_normed.shape[-1], q_normed.dtype
+            )
+            pad_buf[:m_local].copy_(q_normed)
+            pad_buf[m_local:pad_target].zero_()
+            return self.wq_b(pad_buf)[0][:m_local].view(
+                -1, self.n_heads, self.head_dim
+            )
         return self.wq_b(q_normed)[0].view(-1, self.n_heads, self.head_dim)
 
     def _prepare_q_proj(

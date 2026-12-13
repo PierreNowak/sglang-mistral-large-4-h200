@@ -15,6 +15,7 @@ import torch
 from sglang.kernels.jit.utils import cache_once
 from sglang.kernels.ops.communication import fused_all_reduce
 from sglang.kernels.ops.communication.comm_registry import CommRegistry
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
@@ -24,6 +25,8 @@ _COMMS = CommRegistry("ar_fusion")
 
 # 2-shot from this many rows; measured on GB300 at hidden 6144.
 _TWO_SHOT_MIN_TOKENS = {4: 44, 8: 17}
+# Measured on 8xH200 (SM90) at hidden 6144.
+_SM90_TWO_SHOT_MIN_TOKENS = {4: 44, 8: 8}
 _TWO_SHOT_MIN_TOKENS_DEFAULT = 44
 
 _MAX_CLUSTER_SIZE = 8  # portable cluster size limit
@@ -67,9 +70,10 @@ def get_cluster_size(hidden_size: int) -> int:
 
 
 def _two_shot(world_size: int, num_tokens: int) -> bool:
-    return num_tokens >= _TWO_SHOT_MIN_TOKENS.get(
-        world_size, _TWO_SHOT_MIN_TOKENS_DEFAULT
+    table = (
+        _SM90_TWO_SHOT_MIN_TOKENS if get_platform().is_sm90 else _TWO_SHOT_MIN_TOKENS
     )
+    return num_tokens >= table.get(world_size, _TWO_SHOT_MIN_TOKENS_DEFAULT)
 
 
 # Residual + RMSNorm epilogue (MiniMax M3). The fakes mirror their op's signature,
@@ -78,6 +82,16 @@ def _two_shot(world_size: int, num_tokens: int) -> bool:
 
 def _residual_norm_fake(world_size, partial, residual, norm_weight, eps):
     return torch.empty_like(residual), torch.empty_like(residual)
+
+
+def _residual_norm_fp8_quant_fake(world_size, partial, residual, norm_weight, eps):
+    num_tokens, hidden_size = residual.shape
+    aligned_m = (num_tokens + 3) // 4 * 4
+    quantized = torch.empty_like(residual, dtype=torch.float8_e4m3fn)
+    scales = residual.new_empty(
+        (hidden_size // 128, aligned_m), dtype=torch.float32
+    ).transpose(-1, -2)[:num_tokens, :]
+    return torch.empty_like(residual), torch.empty_like(residual), quantized, scales
 
 
 def _moe_residual_norm_fake(
@@ -106,6 +120,31 @@ def all_reduce_residual_norm(
     """``(rmsnorm(r), r)`` with ``r = allreduce(partial) + residual``, both new tensors."""
     num_tokens, hidden_size = partial.shape
     return fused_all_reduce.push.all_reduce_residual_norm(
+        _COMMS.get(world_size),
+        partial,
+        residual,
+        norm_weight,
+        eps,
+        cluster_size=get_cluster_size(hidden_size),
+        two_shot=_two_shot(world_size, num_tokens),
+        residual_out=torch.empty_like(residual),
+    )
+
+
+@register_custom_op(
+    op_name="push_all_reduce_residual_norm_fp8_quant",
+    fake_impl=_residual_norm_fp8_quant_fake,
+)
+def all_reduce_residual_norm_fp8_quant(
+    world_size: int,
+    partial: torch.Tensor,
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``(rmsnorm(r), r, fp8(rmsnorm(r)), col_major_scales)`` with ``r = allreduce(partial) + residual``."""
+    num_tokens, hidden_size = partial.shape
+    return fused_all_reduce.push.all_reduce_residual_norm_fp8_quant(
         _COMMS.get(world_size),
         partial,
         residual,

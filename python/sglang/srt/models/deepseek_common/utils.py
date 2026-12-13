@@ -12,7 +12,7 @@
 # limitations under the License.
 # ==============================================================================
 import logging
-from typing import Optional
+from typing import Optional, Tuple, Union
 
 import torch
 
@@ -218,3 +218,183 @@ def _get_llama_4_scaling(
         1 + torch.floor(positions / original_max_position_embeddings)
     )
     return scaling[..., None, None]
+
+
+def supports_zero_copy_apply_into(linear: torch.nn.Module) -> bool:
+    """Return True iff ``linear`` is a ``RowParallelLinear`` whose ``quant_method``
+    writes directly into caller-owned ``output_tensor`` without an intermediate copy.
+
+    Cached on ``linear`` after the first post-weight-load check.
+    """
+    cached = getattr(linear, "_supports_zero_copy_apply_into", None)
+    if cached is not None:
+        return cached
+
+    from sglang.srt.layers.linear import RowParallelLinear
+    from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+    from sglang.srt.layers.quantization.fp8_utils import (
+        deepgemm_w8a8_block_fp8_linear_with_fallback,
+    )
+    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+    from sglang.srt.utils import use_intel_amx_backend
+
+    supported = False
+    if isinstance(linear, RowParallelLinear):
+        qm = getattr(linear, "quant_method", None)
+        if isinstance(qm, UnquantizedLinearMethod):
+            supported = True
+        elif isinstance(qm, Fp8LinearMethod):
+            supported = bool(
+                qm.block_quant
+                and not qm.use_marlin
+                and not qm.use_npu_block_fp8
+                and not qm.use_mxfp8
+                and not qm.block_fp8_as_mxfp8
+                and not use_intel_amx_backend(linear)
+                and not getattr(linear, "small_m_w8a16", False)
+                and getattr(
+                    qm.w8a8_block_fp8_linear, "func", qm.w8a8_block_fp8_linear
+                )
+                is deepgemm_w8a8_block_fp8_linear_with_fallback
+            )
+    linear._supports_zero_copy_apply_into = supported
+    return supported
+
+
+def supports_sm90_deepgemm_block128_fp8(linear: torch.nn.Module) -> bool:
+    """Return True iff ``linear`` is an SM90 block-128 FP8 linear backed by
+    ``deepgemm_w8a8_block_fp8_linear_with_fallback`` with FP32 activation
+    scales (non-UE8M0), capable of directly consuming a pre-quantized
+    ``(x_fp8, x_scale)`` pair with TMA-aligned column-major FP32 scales.
+
+    Cached on ``linear`` after the first check.
+    """
+    cached = getattr(linear, "_supports_sm90_deepgemm_block128_fp8", None)
+    if cached is not None:
+        return cached
+
+    from sglang.srt.layers import deep_gemm_wrapper
+    from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
+    from sglang.srt.layers.quantization.fp8_utils import (
+        deepgemm_w8a8_block_fp8_linear_with_fallback,
+    )
+    from sglang.srt.utils import use_intel_amx_backend
+
+    supported = False
+    qm = getattr(linear, "quant_method", None)
+    weight = getattr(linear, "weight", None)
+    if (
+        isinstance(qm, Fp8LinearMethod)
+        and qm.block_quant
+        and not qm.use_marlin
+        and not qm.use_npu_block_fp8
+        and not qm.use_mxfp8
+        and not qm.block_fp8_as_mxfp8
+        and not use_intel_amx_backend(linear)
+        and not getattr(linear, "small_m_w8a16", False)
+        and list(qm.weight_block_size or ()) == [128, 128]
+        and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        and not deep_gemm_wrapper.DEEPGEMM_SCALE_UE8M0
+        and not (
+            isinstance(qm.quant_config, Fp8Config)
+            and qm.quant_config.scale_fmt == "ue8m0"
+        )
+        and getattr(qm.w8a8_block_fp8_linear, "func", qm.w8a8_block_fp8_linear)
+        is deepgemm_w8a8_block_fp8_linear_with_fallback
+        and isinstance(weight, torch.Tensor)
+        and weight.ndim == 2
+        and weight.dtype == torch.float8_e4m3fn
+        and weight.shape[0] % 64 == 0
+        and weight.shape[1] % 128 == 0
+    ):
+        supported = True
+    linear._supports_sm90_deepgemm_block128_fp8 = supported
+    return supported
+
+
+def _maybe_carv2_mc_out_for_row_linear(
+    linear: torch.nn.Module,
+    x: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
+    min_tokens: int = 1024,
+) -> Optional[torch.Tensor]:
+    """Return a CARv2 multicast pull-workspace view for ``linear``'s output when
+    SM90 comm/norm fusion is enabled and the subsequent TP all-reduce will run
+    eager zero-copy multicast 2-shot pull, or ``None`` otherwise."""
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+    from sglang.srt.runtime_context import (
+        get_exec,
+        get_forward,
+        get_parallel,
+        get_platform,
+    )
+
+    if (
+        not envs.SGLANG_ENABLE_SM90_COMM_NORM_FUSION.get()
+        or not get_platform().is_sm90
+        or get_exec().deterministic.enable_deterministic_inference
+        or is_batch_invariant_mode_enabled()
+    ):
+        return None
+    if isinstance(x, tuple):
+        if (
+            len(x) != 2
+            or not isinstance(x[0], torch.Tensor)
+            or x[0].ndim != 2
+            or x[0].dtype != torch.float8_e4m3fn
+        ):
+            return None
+        x_tensor = x[0]
+        out_dtype = torch.bfloat16
+    else:
+        if not isinstance(x, torch.Tensor) or x.ndim != 2 or x.dtype != torch.bfloat16:
+            return None
+        x_tensor = x
+        out_dtype = x.dtype
+    if not _is_cuda or torch.compiler.is_compiling() or x_tensor.shape[0] < min_tokens:
+        return None
+
+    from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+    from sglang.srt.layers.layer_boundary import get_attn_tp_context
+    from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+        is_in_breakable_cuda_graph,
+    )
+    from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+        is_in_tc_piecewise_cuda_graph,
+    )
+
+    in_bcg = is_in_breakable_cuda_graph()
+    if not in_bcg and torch.cuda.is_current_stream_capturing():
+        return None
+
+    parallel = get_parallel()
+    exec_ctx = get_exec()
+    if (
+        is_in_tc_piecewise_cuda_graph()
+        or get_forward().sp_active
+        or is_dp_attention_enabled()
+        or parallel.dwdp_size > 1
+        or parallel.enable_prefill_cp
+        or parallel.attn_cp_size > 1
+        or parallel.attn_tp_size != parallel.tp_size
+        or get_attn_tp_context().input_scattered
+        or exec_ctx.comm.enable_quant_communications
+        or exec_ctx.overlap.enable_two_batch_overlap
+    ):
+        return None
+
+    tp_group = getattr(linear, "tp_group", None)
+    if tp_group is None or getattr(tp_group, "world_size", 1) <= 1:
+        return None
+    if not supports_zero_copy_apply_into(linear):
+        return None
+
+    ca_comm = getattr(tp_group, "ca_comm", None)
+    if ca_comm is None or (not in_bcg and getattr(ca_comm, "_in_capture", False)):
+        return None
+    mc_fn = getattr(ca_comm, "mc_out", None)
+    if mc_fn is None:
+        return None
+    cand = mc_fn(x_tensor.shape[0], linear.output_size, out_dtype)
+    if cand is not None and cand.data_ptr() != x_tensor.data_ptr():
+        return cand
+    return None

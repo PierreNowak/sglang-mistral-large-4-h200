@@ -506,22 +506,26 @@ struct AllReduceKernel {
 
     const auto& pull = comm.get_pull_obj();
     const auto graph_params = use_graph ? graph_params_opt.value().data_ptr() : nullptr;
-    // only 2shot pull + graph mode forces inplace implementation
+    // Graph mode reduces over the caller's own registered buffers and only
+    // barriers on this plane; the eager modes stage the input through it.
+    const auto ws = pull.get_workspace<kWorldSize>(use_graph ? 0 : nbytes);
+    // only 2shot pull + graph mode forces inplace implementation, or an input
+    // already written directly into this rank's multicast pull workspace
     const auto is_inplace = use_graph && algo == "2shot_pull";
-    Tensor out = is_inplace ? in : ffi::empty_like(in);
+    const auto is_mc_inplace =
+        !use_graph && use_multicast && algo == "2shot_pull" && in.data_ptr() == ws.workspaces[pull.rank];
+    Tensor out = (is_inplace || is_mc_inplace) ? in : ffi::empty_like(in);
     const auto params = PullParams{
         .output = out.data_ptr(),
         .num_vecs = num_vecs,
         .rank = pull.rank,
         .graph_params = static_cast<void* const*>(graph_params),
-        // Graph mode reduces over the caller's own registered buffers and only
-        // barriers on this plane; the eager modes stage the input through it.
-        .ws = pull.get_workspace<kWorldSize>(use_graph ? 0 : nbytes),
+        .ws = ws,
     };
-    const auto& ws = params.ws;
     CHECK_HOST(!use_multicast || ws.mc_workspace != nullptr) << "multicast needs a plane with an mc workspace";
 
     const auto cuda_memcpy = [&](void* dst, const void* src) {
+      if (dst == src) return;
       if constexpr (SGL_ARCH_HOPPER_OR_GREATER) {  // PDL memcpy is faster
         // based on micro benchmark, only enable when batch size is small + aligned
         constexpr int64_t threshold_MB = SGL_ARCH_BLACKWELL_OR_GREATER ? 1024 : 8;

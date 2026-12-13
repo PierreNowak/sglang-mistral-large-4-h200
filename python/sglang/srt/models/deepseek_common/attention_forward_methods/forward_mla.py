@@ -60,6 +60,7 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_hip,
     _is_musa,
     _is_sail,
+    _maybe_carv2_mc_out_for_row_linear,
 )
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.state_capturer.indexer_topk import (
@@ -164,7 +165,11 @@ def _finish_absorb_output(module, attn_bmm_output, attention_output_gate, topk_i
         attn_bmm_output = _apply_attention_output_gate(
             module, attn_bmm_output, attention_output_gate
         )
-    output, _ = module.o_proj(attn_bmm_output)
+    mc_out = _maybe_carv2_mc_out_for_row_linear(module.o_proj, attn_bmm_output)
+    if mc_out is not None:
+        output, _ = module.o_proj(attn_bmm_output, output_tensor=mc_out)
+    else:
+        output, _ = module.o_proj(attn_bmm_output)
     if module.next_skip_topk is None:
         return output
     return output, topk_indices if module.next_skip_topk else None

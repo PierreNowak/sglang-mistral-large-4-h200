@@ -1943,6 +1943,11 @@ class Envs:
     SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB = EnvInt(_k31_gb_best(32 * 1024, 16 * 1024))
     SGLANG_FORCE_CUSTOM_ALL_REDUCE_V2_PULL_SIZE_KB = EnvInt(None)
     SGLANG_FORCE_CUSTOM_ALL_REDUCE_V2_PUSH_SIZE_KB = EnvInt(None)
+    # Optional override for CustomAllReduceV2 multicast CTA count (0 keeps tuned default).
+    SGLANG_CUSTOM_ALL_REDUCE_V2_MC_BLOCKS = EnvInt(0)
+    # SM90 NVLS pull/push all-reduce + AddRMSNorm + FP8 quant fusion and CARv2 mc_out.
+    # Auto-gated by SM90 capability and disabled under --enable-deterministic-inference.
+    SGLANG_ENABLE_SM90_COMM_NORM_FUSION = EnvBool(True)
     # See docs/references/environment_variables.
     SGLANG_ENABLE_PCIE_IPC_ALLREDUCE = EnvBool(False)
     SGLANG_PCIE_IPC_MAX_NUMEL = EnvInt(0)

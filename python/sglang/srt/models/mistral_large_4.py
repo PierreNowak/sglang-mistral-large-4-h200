@@ -1,16 +1,32 @@
+import logging
 import math
-from collections.abc import Iterable, Iterator
-from typing import Optional
+from collections.abc import Callable, Iterable, Iterator
+from typing import Optional, Union
 
 import regex as re
 import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.configs.model_config import dsa_kv_source_layers
 from sglang.srt.environ import envs
-from sglang.srt.layers.layernorm import LayerNorm
+from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.layers.attention.dsa.utils import (
+    maybe_prefetch_next_full_attention_kv,
+)
+from sglang.srt.layers.attention.index_topk_share import IndexTopKShareState
+from sglang.srt.layers.aux_hidden_states import AuxHiddenStatePacker
+from sglang.srt.layers.communication import ml4_pull_ar_fusion
+from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+from sglang.srt.layers.layer_boundary import (
+    append_stages,
+    get_attn_tp_context,
+    is_dense_ffn_fully_dp,
+)
+from sglang.srt.layers.layernorm import LayerNorm, PreQuantFp8Pair as _PreQuantFp8Pair
 from sglang.srt.layers.linear import ColumnParallelLinear, ReplicatedLinear
+from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8 import Fp8Config
 from sglang.srt.layers.quantization.modelopt_quant import (
@@ -21,20 +37,62 @@ from sglang.srt.layers.rotary_embedding.rope_variant import (
     DeepseekScalingRotaryEmbedding,
 )
 from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
+    is_in_breakable_cuda_graph,
+)
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+    is_in_tc_piecewise_cuda_graph,
+)
 from sglang.srt.model_loader.weight_utils import sharded_weight_loader
+from sglang.srt.models.deepseek_common.utils import (
+    _get_llama_4_scaling,
+    supports_sm90_deepgemm_block128_fp8,
+)
 from sglang.srt.models.deepseek_v2 import (
     DeepseekV2AttentionMLA,
     DeepseekV2DecoderLayer,
+    DeepseekV2MLP,
     DeepseekV2Model,
     DeepseekV3ForCausalLM,
 )
 from sglang.srt.models.mistral_large_3 import MistralLarge3ForCausalLM
-from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_forward,
+    get_parallel,
+    get_platform,
+)
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
-from sglang.srt.utils import is_hip
+from sglang.srt.utils import BumpAllocator, is_hip
+
+logger = logging.getLogger(__name__)
 
 _LEROPE_ALPHA = "model.lerope_alpha"
+
+
+def _uses_ml4_push_plane_fusion(hidden_size: int) -> bool:
+    """Fuse TP all-reduce + residual add + RMSNorm on SM90+ push plane."""
+    if not envs.SGLANG_ENABLE_SM90_COMM_NORM_FUSION.get():
+        return False
+    if get_exec().deterministic.enable_deterministic_inference:
+        return False
+    parallel = get_parallel()
+    return bool(
+        not is_hip()
+        and get_platform().is_sm90
+        and hidden_size % 256 == 0
+        and parallel.tp_size > 1
+        and parallel.attn_tp_size == parallel.tp_size
+        and parallel.attn_cp_size == 1
+        and not parallel.enable_prefill_cp
+        and parallel.pp_size == 1
+        and not is_dp_attention_enabled()
+        and not is_dense_ffn_fully_dp()
+        and get_moe_a2a_backend().is_none()
+        and get_exec().comm.flashinfer_allreduce_fusion_backend is None
+    )
 
 
 def kv_source_layer_ids(config: PretrainedConfig) -> list[int]:
@@ -112,7 +170,8 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             self.ssmax_scaling_b = self._sharded_head_param()
         if self.indexer is not None:
             self.indexer.q_input_norm = LayerNorm(
-                self.hidden_size, eps=config.indexer_norm_eps
+                self.hidden_size,
+                eps=config.indexer_norm_eps,
             )
 
     def _build_nope_projections(
@@ -163,6 +222,29 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
         )
         return q * factor.unsqueeze(-1).to(q.dtype)
 
+    def _make_consumer_latent_placeholder(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        dtype: Optional[torch.dtype] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # Attention reads the provider's cache; this placeholder is never stored.
+        latent_dim = self.kv_lora_rank + (
+            self.qk_rope_head_dim if self.has_rope else 0
+        )
+        if isinstance(hidden_states, tuple):
+            like_dtype = dtype or torch.bfloat16
+            rows = hidden_states[0].shape[0]
+            device = hidden_states[0].device
+            latent_cache = torch.zeros(
+                (rows, latent_dim), dtype=like_dtype, device=device
+            )
+        else:
+            latent_cache = hidden_states.new_zeros(
+                hidden_states.shape[0], latent_dim
+            )
+        return latent_cache, latent_cache[..., : self.kv_lora_rank]
+
     def prepare_q_latent_without_q_lora(
         self,
         positions: torch.Tensor,
@@ -172,7 +254,31 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
         q_replicate_active: bool,
         prev_topk_indices: Optional[torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-        q = self.q_proj(hidden_states)[0].view(
+        if isinstance(hidden_states, tuple):
+            assert (
+                not self.save_kv_cache
+                and not self.should_run_indexer(prev_topk_indices)
+                and not q_replicate_active
+            ), (
+                f"Layer {self.layer_id} received FP8-only hidden_states but requires BF16 "
+                f"(save_kv_cache={self.save_kv_cache}, skip_topk={self.skip_topk}, "
+                f"q_replicate_active={q_replicate_active})"
+            )
+            q_in = hidden_states
+        else:
+            q_pre_quant = hidden_states.__dict__.pop("_sm90_fp8_pre_quant", None)
+            q_in = (
+                q_pre_quant
+                if (
+                    q_pre_quant is not None
+                    and not q_replicate_active
+                    and isinstance(q_pre_quant, tuple)
+                    and len(q_pre_quant) == 2
+                    and q_pre_quant[0].shape[0] == hidden_states.shape[0]
+                )
+                else hidden_states
+            )
+        q = self.q_proj(q_in)[0].view(
             -1, self.num_local_heads, self.qk_head_dim
         )
         # SSMax is a per-token, per-head scalar, so it commutes with RoPE.
@@ -181,12 +287,9 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             latent_cache = self.kv_a_proj_with_mqa(hidden_states)[0]
             k_nope = self.kv_a_layernorm(latent_cache[..., : self.kv_lora_rank])
         else:
-            # Attention reads the provider's cache; this placeholder is never stored.
-            latent_dim = self.kv_lora_rank + (
-                self.qk_rope_head_dim if self.has_rope else 0
+            latent_cache, k_nope = self._make_consumer_latent_placeholder(
+                q if isinstance(hidden_states, tuple) else hidden_states
             )
-            latent_cache = hidden_states.new_zeros(hidden_states.shape[0], latent_dim)
-            k_nope = latent_cache[..., : self.kv_lora_rank]
         topk_indices = self._select_topk(
             positions, hidden_states, forward_batch, prev_topk_indices
         )
@@ -205,6 +308,38 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             return maybe_capture_indexer_topk(self.layer_id, prev_topk_indices)
         if self.indexer.should_defer_q_input_norm(forward_batch):
             q_lora = hidden_states
+        elif (
+            envs.SGLANG_ENABLE_SM90_COMM_NORM_FUSION.get()
+            and get_platform().is_sm90
+            and not get_exec().deterministic.enable_deterministic_inference
+            and not is_batch_invariant_mode_enabled()
+            and not is_hip()
+            and not torch.compiler.is_compiling()
+            and not is_in_breakable_cuda_graph()
+            and forward_batch.forward_mode.is_target_verify()
+            and isinstance(hidden_states, torch.Tensor)
+            and hidden_states.is_cuda
+            and hidden_states.ndim == 2
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.shape[0] > 8
+            and hidden_states.shape[1] == 6144
+            and getattr(self.indexer, "q_input_norm", None) is not None
+            and self.indexer.q_input_norm.elementwise_affine
+            and supports_sm90_deepgemm_block128_fp8(self.indexer.wq_b)
+        ):
+            from sglang.kernels.ops.layernorm.fast_bf16_norm_fp8_quant_jit import (
+                fast_bf16_layernorm_fp8_quant,
+            )
+
+            q_norm = self.indexer.q_input_norm
+            q_lora = _PreQuantFp8Pair(
+                fast_bf16_layernorm_fp8_quant(
+                    hidden_states,
+                    q_norm.weight,
+                    q_norm.bias if q_norm.use_bias else None,
+                    q_norm.variance_epsilon,
+                )
+            )
         else:
             q_lora = self.indexer.q_input_norm(hidden_states)
         return self.run_mla_indexer(
@@ -227,6 +362,45 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
 class MistralLarge4DecoderLayer(DeepseekV2DecoderLayer):
     attention_cls = MistralLarge4AttentionMLA
 
+    def _build_stages(
+        self,
+        *,
+        input_layernorm: nn.Module,
+        post_attention_layernorm: nn.Module,
+        qkv_latent_func: Optional[Callable],
+        **modules,
+    ):
+        if (
+            self.is_nextn
+            or not _uses_ml4_push_plane_fusion(self.config.hidden_size)
+        ):
+            return super()._build_stages(
+                input_layernorm=input_layernorm,
+                post_attention_layernorm=post_attention_layernorm,
+                qkv_latent_func=qkv_latent_func,
+                **modules,
+            )
+        from sglang.srt.layers.layer_boundary.fusions.custom_all_reduce_fusion import (
+            CustomAllReduceFusion,
+        )
+
+        fusions = CustomAllReduceFusion(
+            hidden_size=self.config.hidden_size,
+            defers_finalize=False,
+        )
+        attn, ffn = self.stage_facts(
+            self.config, self.layer_id, is_nextn=self.is_nextn, **modules
+        )
+        attn_boundary, ffn_boundary = append_stages(
+            (
+                attn,
+                input_layernorm,
+                {"qkv_latent_func": qkv_latent_func, "fusions": fusions},
+            ),
+            (ffn, post_attention_layernorm, {"fusions": fusions}),
+        )
+        return attn_boundary, ffn_boundary
+
 
 class MistralLarge4Model(DeepseekV2Model):
     decoder_layer_cls = MistralLarge4DecoderLayer
@@ -237,6 +411,13 @@ class MistralLarge4Model(DeepseekV2Model):
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
     ) -> None:
+        if _uses_ml4_push_plane_fusion(config.hidden_size):
+            from sglang.srt.layers.quantization.mxfp4_flashinfer_trtllm_moe import (
+                register_fused_all_reduce_comm,
+            )
+
+            # 5 MiB push slot fits all 384 rows at hidden_size=6144 BF16 (4.5 MiB).
+            register_fused_all_reduce_comm(max_push_size=5 * 1024 * 1024)
         super().__init__(config, quant_config, prefix=prefix)
         self.lerope_alpha: Optional[nn.Parameter] = None
         if config.lerope:
@@ -255,6 +436,319 @@ class MistralLarge4Model(DeepseekV2Model):
                 if attn.indexer is not None:
                     attn.indexer.tp_split_min_rows = 1024
                     attn.indexer._defer_q_input_norm = True
+        if (
+            envs.SGLANG_ENABLE_SM90_COMM_NORM_FUSION.get()
+            and get_platform().is_sm90
+            and not get_exec().deterministic.enable_deterministic_inference
+        ):
+            for layer_id in range(self.start_layer, self.end_layer):
+                layer = self.layers[layer_id]
+                if hasattr(layer, "input_layernorm") and hasattr(
+                    layer.self_attn, "q_proj"
+                ):
+                    layer.input_layernorm.enable_sm90_fp8_pre_quant(
+                        consumer_linear=layer.self_attn.q_proj,
+                        min_tokens=1024,
+                        skip_bf16=(
+                            not layer.self_attn.save_kv_cache
+                            and bool(getattr(layer.self_attn, "skip_topk", False))
+                            and not getattr(layer.self_attn, "is_nextn", False)
+                        ),
+                    )
+        self._pull_ar_fusion = self._maybe_init_pull_ar_fusion(config)
+
+    def _maybe_init_pull_ar_fusion(
+        self, config: PretrainedConfig
+    ) -> Optional[ml4_pull_ar_fusion.ML4PullArFusion]:
+        if not ml4_pull_ar_fusion.requested():
+            return None
+        layers = self.layers[self.start_layer : self.end_layer]
+        if not layers:
+            return None
+        if not hasattr(self.norm, "weight") or self.norm.weight.dtype != torch.bfloat16:
+            logger.debug(
+                "ML4 pull AR+AddRMSNorm+FP8 fusion skipped: final norm weight is not BF16"
+            )
+            return None
+        for layer in layers:
+            for norm in (layer.input_layernorm, layer.post_attention_layernorm):
+                if (
+                    norm.weight.dtype != torch.bfloat16
+                    or norm.fp32_residual
+                    or norm.cast_x_before_out_mul
+                ):
+                    logger.debug(
+                        "ML4 pull AR+AddRMSNorm+FP8 fusion skipped: layer %d norm unsupported",
+                        layer.layer_id,
+                    )
+                    return None
+            if (
+                getattr(layer.self_attn.o_proj, "reduce_results", False)
+                or getattr(layer.mlp, "reduce_results", False)
+                or getattr(getattr(layer.mlp, "down_proj", None), "reduce_results", False)
+                or getattr(layer.mlp, "_shared_expert_tp1", False)
+                or getattr(layer.self_attn, "defer_cp_decode_attn_tp", False)
+            ):
+                logger.debug(
+                    "ML4 pull AR+AddRMSNorm+FP8 fusion skipped: layer %d producer layout unsupported",
+                    layer.layer_id,
+                )
+                return None
+        return ml4_pull_ar_fusion.ML4PullArFusion.create(
+            config.hidden_size, config.rms_norm_eps
+        )
+
+    @staticmethod
+    def _attn_needs_bf16(layer: MistralLarge4DecoderLayer) -> bool:
+        attn = layer.self_attn
+        return bool(
+            attn.save_kv_cache
+            or not getattr(attn, "skip_topk", False)
+            or getattr(attn, "is_nextn", False)
+            or not supports_sm90_deepgemm_block128_fp8(attn.q_proj)
+        )
+
+    def _pull_ar_fusion_applies(
+        self,
+        forward_batch: ForwardBatch,
+        num_tokens: int,
+        pp_proxy_tensors: Optional[PPProxyTensors],
+    ) -> bool:
+        if self._pull_ar_fusion is None:
+            return False
+        mode = forward_batch.forward_mode
+        return (
+            pp_proxy_tensors is None
+            and self.pp_group.world_size == 1
+            and mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            and not forward_batch.can_run_tbo
+            and self._pull_ar_fusion.applies(num_tokens)
+            and not torch.compiler.is_compiling()
+            and not get_exec().deterministic.enable_deterministic_inference
+            and not is_batch_invariant_mode_enabled()
+            and not is_in_tc_piecewise_cuda_graph()
+            and not get_forward().sp_active
+            and not get_attn_tp_context().input_scattered
+            and (
+                is_in_breakable_cuda_graph()
+                or not torch.cuda.is_current_stream_capturing()
+            )
+        )
+
+    def _local_rmsnorm_for_attn(
+        self,
+        x_bf16: torch.Tensor,
+        layer: MistralLarge4DecoderLayer,
+    ):
+        from sglang.kernels.ops.layernorm.fast_bf16_add_rmsnorm_fp8_quant_oop import (
+            fast_bf16_rmsnorm_fp8_quant,
+        )
+
+        norm = layer.input_layernorm
+        needs_bf16 = self._attn_needs_bf16(layer)
+        if not needs_bf16:
+            _, y_fp8, y_scale = fast_bf16_rmsnorm_fp8_quant(
+                x_bf16,
+                norm.weight.data,
+                norm.variance_epsilon,
+                write_bf16=False,
+            )
+            return _PreQuantFp8Pair((y_fp8, y_scale))
+        if supports_sm90_deepgemm_block128_fp8(layer.self_attn.q_proj):
+            y_bf16, y_fp8, y_scale = fast_bf16_rmsnorm_fp8_quant(
+                x_bf16,
+                norm.weight.data,
+                norm.variance_epsilon,
+                write_bf16=True,
+            )
+            y_bf16._sm90_fp8_pre_quant = (y_fp8, y_scale)
+            return y_bf16
+        return norm(x_bf16)
+
+    def _forward_pull_ar_fusion(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> Union[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+        fusion = self._pull_ar_fusion
+        assert fusion is not None
+        num_tokens = hidden_states.shape[0]
+        total_num_layers = self.end_layer - self.start_layer
+        index_topk_share = IndexTopKShareState(forward_batch, None)
+        device = positions.device
+        zero_allocator = BumpAllocator(
+            buffer_size=total_num_layers * 2,
+            dtype=torch.float32,
+            device=device,
+        )
+        gemm_output_zero_allocator = (
+            BumpAllocator(
+                buffer_size=self.gemm_output_zero_allocator_size,
+                dtype=torch.float32,
+                device=device,
+            )
+            if getattr(self, "gemm_output_zero_allocator_size", 0) > 0
+            else None
+        )
+        llama_4_scaling: Optional[torch.Tensor] = None
+        if self.llama_4_scaling_config is not None:
+            llama_4_scaling = _get_llama_4_scaling(
+                original_max_position_embeddings=self.llama_4_scaling_config[
+                    "original_max_position_embeddings"
+                ],
+                scaling_beta=self.llama_4_scaling_config["beta"],
+                positions=positions,
+            )
+        aux_hidden_states = AuxHiddenStatePacker(len(self.layers_to_capture))
+        layers_to_capture = set(self.layers_to_capture)
+
+        row0, rows = fusion.rows(num_tokens)
+        residual_shard = hidden_states[row0 : row0 + rows].clone()
+
+        if self.start_layer in layers_to_capture:
+            aux_hidden_states.capture(hidden_states)
+
+        x = self._local_rmsnorm_for_attn(hidden_states, self.layers[self.start_layer])
+
+        for i in range(self.start_layer, self.end_layer):
+            with get_global_expert_distribution_recorder().with_current_layer(i):
+                layer = self.layers[i]
+                attn_out = layer.self_attn(
+                    positions=positions,
+                    hidden_states=x,
+                    forward_batch=forward_batch,
+                    zero_allocator=zero_allocator,
+                    llama_4_scaling=llama_4_scaling,
+                    input_on_attn_tp_slices=False,
+                    prev_topk_indices=index_topk_share.topk_indices,
+                )
+                if isinstance(attn_out, tuple):
+                    attn_out, topk_indices = attn_out
+                else:
+                    topk_indices = None
+                get_attn_tp_context().clear_attn_inputs()
+                index_topk_share.update(topk_indices)
+
+                maybe_prefetch_next_full_attention_kv(
+                    forward_batch, self.next_full_attention_layer_id.get(i)
+                )
+
+                post_norm = layer.post_attention_layernorm
+                if isinstance(
+                    layer.mlp, DeepseekV2MLP
+                ) and supports_sm90_deepgemm_block128_fp8(layer.mlp.gate_up_proj):
+                    x = fusion.site_fp8_only(
+                        attn_out,
+                        residual_shard,
+                        post_norm.weight.data,
+                        post_norm.variance_epsilon,
+                    )
+                else:
+                    x = fusion.site_bf16(
+                        attn_out,
+                        residual_shard,
+                        post_norm.weight.data,
+                        post_norm.variance_epsilon,
+                    )
+
+                mlp_alloc = (
+                    None
+                    if isinstance(layer.mlp, DeepseekV2MLP)
+                    else gemm_output_zero_allocator
+                )
+                mlp_out = layer.mlp(x, forward_batch, mlp_alloc)
+
+                next_i = i + 1
+                if next_i < self.end_layer:
+                    next_layer = self.layers[next_i]
+                    if next_i in layers_to_capture:
+                        res_full = fusion.site_capture_residual(
+                            mlp_out, residual_shard
+                        )
+                        aux_hidden_states.capture(res_full)
+                        x = self._local_rmsnorm_for_attn(res_full, next_layer)
+                    elif not self._attn_needs_bf16(next_layer):
+                        x = fusion.site_fp8_only(
+                            mlp_out,
+                            residual_shard,
+                            next_layer.input_layernorm.weight.data,
+                            next_layer.input_layernorm.variance_epsilon,
+                        )
+                    else:
+                        x = fusion.site_bf16(
+                            mlp_out,
+                            residual_shard,
+                            next_layer.input_layernorm.weight.data,
+                            next_layer.input_layernorm.variance_epsilon,
+                        )
+                else:
+                    if self.end_layer in layers_to_capture:
+                        res_full = fusion.site_capture_residual(
+                            mlp_out, residual_shard
+                        )
+                        aux_hidden_states.capture(res_full)
+                        out = self.norm(res_full)
+                    else:
+                        out = fusion.site_bf16(
+                            mlp_out,
+                            residual_shard,
+                            self.norm.weight.data,
+                            self.norm.variance_epsilon,
+                        ).clone()
+
+        fusion.log_first_forward(num_tokens, in_bcg=is_in_breakable_cuda_graph())
+        if len(aux_hidden_states) == 0:
+            return out
+        return out, aux_hidden_states.finalize()
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        input_embeds: torch.Tensor = None,
+        pp_proxy_tensors: Optional[PPProxyTensors] = None,
+    ) -> Union[torch.Tensor, PPProxyTensors]:
+        if self._pull_ar_fusion is not None:
+            if (
+                not self._pull_ar_fusion.is_bound
+                and not torch.cuda.is_current_stream_capturing()
+                and not torch.compiler.is_compiling()
+            ):
+                # Bind lazily on the first eager warmup forward (even if M < min_tokens)
+                # so symm_out & CARv2 pull buffers are ready before any BCG capture.
+                self._pull_ar_fusion.ensure_bound()
+            num_tokens = (
+                input_embeds.shape[0]
+                if input_embeds is not None
+                else input_ids.shape[0]
+            )
+            if self._pull_ar_fusion_applies(
+                forward_batch, num_tokens, pp_proxy_tensors
+            ):
+                hidden_states = (
+                    self.embed_tokens(input_ids)
+                    if input_embeds is None
+                    else input_embeds
+                )
+                if (
+                    hidden_states.is_cuda
+                    and hidden_states.dtype == torch.bfloat16
+                    and hidden_states.ndim == 2
+                    and hidden_states.shape[1] == self.config.hidden_size
+                ):
+                    return self._forward_pull_ar_fusion(
+                        positions, hidden_states, forward_batch
+                    )
+                input_embeds = hidden_states
+        return super().forward(
+            input_ids,
+            positions,
+            forward_batch,
+            input_embeds=input_embeds,
+            pp_proxy_tensors=pp_proxy_tensors,
+        )
 
     def local_attention_layers(self) -> list[MistralLarge4AttentionMLA]:
         return [

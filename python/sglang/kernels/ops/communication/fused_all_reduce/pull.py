@@ -164,3 +164,112 @@ def all_reduce_norm_residual(
         num_blocks,
         rows_per_group,
     )
+
+
+# Mistral Large 4: row-sharded residual add + optional RMSNorm + optional group-128 FP8 quant
+
+
+def all_reduce_add_rmsnorm_bf16(
+    comm: Communicator,
+    partial: torch.Tensor,
+    partial_mc: int,
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    out: torch.Tensor,
+    out_mc: int,
+    *,
+    row0: int,
+    rows: int,
+    num_blocks: int,
+    rows_per_group: int,
+) -> None:
+    """``v = bf16(allreduce(partial) + residual)`` into ``residual`` (this rank's
+    ``[rows, H]`` shard), then ``bf16(rmsnorm(v) * norm_weight)`` multicast into
+    ``out`` (``[T, H]`` bf16) for every rank."""
+    hidden_size = partial.shape[1]
+    _module("add_rmsnorm_fp8", "all_reduce_add_rmsnorm_bf16", hidden_size).run(
+        comm,
+        partial,
+        partial_mc,
+        residual,
+        norm_weight,
+        float(eps),
+        out,
+        out_mc,
+        row0,
+        rows,
+        num_blocks,
+        rows_per_group,
+    )
+
+
+def all_reduce_add_rmsnorm_fp8_only(
+    comm: Communicator,
+    partial: torch.Tensor,
+    partial_mc: int,
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    out: torch.Tensor,
+    out_mc: int,
+    scales: torch.Tensor,
+    scales_mc: int,
+    *,
+    row0: int,
+    rows: int,
+    num_blocks: int,
+    rows_per_group: int,
+) -> None:
+    """``v = bf16(allreduce(partial) + residual)`` into ``residual`` (this rank's
+    ``[rows, H]`` shard), then per-128 FP8 E4M3 quant of
+    ``bf16(rmsnorm(v) * norm_weight)`` multicast into ``out`` (``[T, H]`` fp8)
+    and ``scales`` (``[T, H / 128]`` fp32, DeepGEMM MN-major layout)."""
+    hidden_size = partial.shape[1]
+    _module("add_rmsnorm_fp8", "all_reduce_add_rmsnorm_fp8_only", hidden_size).run(
+        comm,
+        partial,
+        partial_mc,
+        residual,
+        norm_weight,
+        float(eps),
+        out,
+        out_mc,
+        scales,
+        scales_mc,
+        row0,
+        rows,
+        num_blocks,
+        rows_per_group,
+    )
+
+
+def all_reduce_add_residual_capture(
+    comm: Communicator,
+    partial: torch.Tensor,
+    partial_mc: int,
+    residual: torch.Tensor,
+    out: torch.Tensor,
+    out_mc: int,
+    *,
+    row0: int,
+    rows: int,
+    num_blocks: int,
+    rows_per_group: int,
+) -> None:
+    """``v = bf16(allreduce(partial) + residual)`` into ``residual`` (this rank's
+    ``[rows, H]`` shard) and multicast as bf16 into ``out`` (``[T, H]`` bf16)
+    for aux hidden-state capture boundaries."""
+    hidden_size = partial.shape[1]
+    _module("add_rmsnorm_fp8", "all_reduce_add_residual_capture", hidden_size).run(
+        comm,
+        partial,
+        partial_mc,
+        residual,
+        out,
+        out_mc,
+        row0,
+        rows,
+        num_blocks,
+        rows_per_group,
+    )
