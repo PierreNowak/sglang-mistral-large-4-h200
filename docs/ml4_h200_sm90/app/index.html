@@ -1,0 +1,1835 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mistral Large 4 in Motion</title>
+<meta name="description" content="An interactive motion-design slide deck of every mechanism in the SM90 optimization stack serving Mistral-Large-4-1T-A52B-NVFP4 + DSpark on 8× NVIDIA H200 at 1.912× default serving (1.847× BF16 KL-PASS) and 2.163× AgentX-256k speed.">
+<meta property="og:title" content="Mistral Large 4 in Motion">
+<meta property="og:description" content="Eight animated chapters walking through PR #1–#5 (+ experimental L3 PR #7) for Mistral-Large-4-1T-A52B-NVFP4 + DSpark on 8× H200 SXM (SM90, TP8).">
+<meta property="og:type" content="website">
+<meta name="color-scheme" content="light dark">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b0f17'/%3E%3Cpath d='M12 9.5v13l11-6.5z' fill='%232bbf88'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@75..100,500..800&family=JetBrains+Mono:wght@400;600&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600&display=swap">
+<style>html, body { margin: 0; }</style>
+<style>
+/* Screening-room layout: 16:9 animated canvas on the left, live caption and click-to-jump chapter list on the right,
+   segmented beat track and transport controls beneath. Semantic stage colors: blue = bytes / KV, orange = compute,
+   amber = stalls / waiting, violet = NVLink / NVLS collectives, emerald = our SM90 stack, grey = stock SGLang. */
+:root {
+  --bg: #f3f5f9; --panel: #ffffff; --panel2: #e8edf5; --ink: #0f1522; --ink2: #465066; --mute: #646e84;
+  --line: #d3d9e4; --edge: #9aa6bb; --link: #1c5cab;
+  --mem: #2a78d6; --cmp: #eb6834; --lat: #d99400; --net: #6250d6; --ok: #149c6c;
+  --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a; --s4: #eda100; --s5: #e0679a; --s6: #6250d6; --s0: #6b758a;
+  --f-disp: "Archivo", "Helvetica Neue", Arial, sans-serif;
+  --f-body: "Source Serif 4", Georgia, "Times New Roman", serif;
+  --f-mono: "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0b0f17; --panel: #131a26; --panel2: #1c2636; --ink: #e7ebf3; --ink2: #b2bbcc; --mute: #8892a6;
+    --line: #2a3446; --edge: #56627a; --link: #86b6ef;
+    --mem: #4a97f0; --cmp: #f07a45; --lat: #e9b23a; --net: #9d92f2; --ok: #35c48f;
+    --s1: #4a97f0; --s2: #f07a45; --s3: #2bbf88; --s4: #e9b23a; --s5: #e877a8; --s6: #9d92f2; --s0: #556075;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0b0f17; --panel: #131a26; --panel2: #1c2636; --ink: #e7ebf3; --ink2: #b2bbcc; --mute: #8892a6;
+  --line: #2a3446; --edge: #56627a; --link: #86b6ef;
+  --mem: #4a97f0; --cmp: #f07a45; --lat: #e9b23a; --net: #9d92f2; --ok: #35c48f;
+  --s1: #4a97f0; --s2: #f07a45; --s3: #2bbf88; --s4: #e9b23a; --s5: #e877a8; --s6: #9d92f2; --s0: #556075;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body { background: var(--bg); color: var(--ink); font: 400 16px/1.5 var(--f-body); -webkit-font-smoothing: antialiased; }
+button { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+h1, h2 { font-family: var(--f-disp); font-stretch: 85%; margin: 0; text-wrap: balance; }
+p { margin: 0; }
+code { font: 400 0.84em var(--f-mono); background: var(--panel2); padding: 0.05em 0.3em; border-radius: 3px; overflow-wrap: anywhere; }
+.eyebrow { font: 600 0.7rem/1.35 var(--f-mono); letter-spacing: 0.07em; text-transform: uppercase; color: var(--mute); }
+
+.app { --pad: max(16px, env(safe-area-inset-left, 0px)); max-width: 1480px; margin: 0 auto; padding-left: var(--pad); padding-right: var(--pad); padding-block: 0 36px; }
+.top { display: flex; flex-wrap: wrap; gap: 12px 32px; align-items: end; justify-content: space-between; padding-block: 16px 14px; border-bottom: 1px solid var(--line); }
+.brand { display: grid; gap: 3px; min-width: 0; }
+.brand h1 { font-size: 1.7rem; font-weight: 800; line-height: 1; }
+.brand p { font: 500 0.86rem/1.35 var(--f-disp); color: var(--ink2); max-width: 64ch; }
+.facts { display: flex; flex-wrap: wrap; gap: 8px 22px; margin: 0; }
+.facts div { display: grid; gap: 1px; }
+.facts dt { font: 600 0.61rem/1.3 var(--f-mono); letter-spacing: 0.07em; text-transform: uppercase; color: var(--mute); }
+.facts dd { margin: 0; font: 720 0.9rem/1.22 var(--f-disp); font-variant-numeric: tabular-nums; }
+.facts dd .hi { color: var(--ok); }
+.facts dd .sub { font: 500 0.78rem var(--f-mono); color: var(--ink2); }
+
+.work { display: grid; grid-template-columns: minmax(0, 2.15fr) minmax(290px, 1fr); gap: 22px; align-items: start; padding-top: 18px; }
+.stage { min-width: 0; display: grid; gap: 10px; }
+.cvscroll { overflow-x: auto; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); position: relative; }
+#cv { display: block; width: 100%; min-width: 640px; aspect-ratio: 16 / 9; cursor: default; }
+.picktext { position: absolute; left: 0; top: 0; overflow: hidden; pointer-events: none; }
+.picktext.on { pointer-events: auto; cursor: text; }
+.picktext > div { position: absolute; left: 0; top: 0; width: 960px; height: 540px; transform-origin: 0 0; }
+.picktext span { position: absolute; white-space: pre; line-height: 1; height: 1.05em; overflow: hidden; color: transparent; }
+.bar { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto auto auto auto; gap: 8px; align-items: center; }
+.ib { width: 36px; height: 36px; border-radius: 50%; border: 1.5px solid var(--line); background: var(--panel); display: grid; place-items: center; cursor: pointer; padding: 0; }
+.ib:hover:not(:disabled) { border-color: var(--edge); }
+.ib:disabled, .navbtn:disabled { opacity: 0.35; cursor: default; }
+.navbtn { height: 36px; border-radius: 999px; border: 1.5px solid var(--line); background: var(--panel); color: var(--ink);
+  font: 700 0.8rem/1 var(--f-disp); letter-spacing: 0.01em; padding: 0 13px; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; white-space: nowrap; }
+.navbtn:hover:not(:disabled) { border-color: var(--edge); background: var(--panel2); }
+.navbtn.primary { background: var(--ink); border-color: var(--ink); color: var(--bg); }
+.navbtn.primary:hover:not(:disabled) { opacity: 0.9; background: var(--ink); border-color: var(--ink); }
+.navbtn svg, .ib svg { width: 13px; height: 13px; fill: currentColor; }
+.ib svg.stroke-ico { fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.track { display: flex; gap: 7px; align-items: center; height: 38px; min-width: 0; }
+.grp { display: flex; gap: 2px; flex: var(--d) 1 0; min-width: 0; }
+.seg { flex: var(--d) 1 0; height: 22px; background: none; border: 0; padding: 8px 0; cursor: pointer; min-width: 3px; }
+.seg span { display: block; height: 6px; border-radius: 3px; background: var(--line); position: relative; overflow: hidden; }
+.seg span i { position: absolute; inset: 0; background: var(--ink); transform-origin: 0 50%; transform: scaleX(0); }
+.seg:hover span { background: var(--edge); }
+.time { font: 500 0.74rem var(--f-mono); color: var(--mute); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.keys { font: 500 0.74rem var(--f-mono); color: var(--mute); }
+
+.side { min-width: 0; display: grid; gap: 14px; align-content: start; }
+.cap { display: grid; gap: 7px; min-height: 13.5rem; align-content: start; }
+.cap h2 { font-size: 1.5rem; font-weight: 780; line-height: 1.08; }
+.cap p { font-size: 0.98rem; color: var(--ink2); max-width: 48ch; }
+.cap p b { color: var(--ink); font-weight: 600; }
+.cap p code { white-space: nowrap; }
+.cap p.files { font: 500 0.7rem/1.5 var(--f-mono); color: var(--mute); overflow-wrap: anywhere; }
+.chapters { list-style: none; margin: 0; padding: 0; display: grid; border-top: 1px solid var(--line); }
+.chapters button { width: 100%; display: grid; grid-template-columns: 2.1em minmax(0, 1fr); gap: 0 8px; align-items: baseline; text-align: left; background: none; border: 0;
+  border-bottom: 1px solid var(--line); padding: 7px 4px 8px; cursor: pointer; position: relative; }
+.chapters button::after { content: ""; position: absolute; left: 0; bottom: -1px; height: 2px; width: calc(var(--p, 0) * 100%); background: var(--ok); }
+.chapters .n { font: 600 0.72rem var(--f-mono); color: var(--mute); }
+.chapters .t { font: 650 0.9rem/1.25 var(--f-disp); color: var(--ink2); }
+.chapters .t small { font: 500 0.77rem var(--f-disp); color: var(--mute); margin-left: 0.45em; }
+.chapters button:hover .t { color: var(--ink); }
+.chapters button[aria-current="true"] .t { color: var(--ink); font-weight: 780; }
+.chapters button[aria-current="true"] .n { color: var(--ok); }
+.keys.touch { display: none; }
+.chaptoggle { display: none; width: 100%; text-align: left; background: none; border: 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line);
+  padding: 11px 4px; font: 600 0.78rem var(--f-mono); color: var(--ink2); cursor: pointer; }
+.chaptoggle::after { content: " ▾"; color: var(--mute); }
+.chaptoggle[aria-expanded="true"]::after { content: " ▴"; }
+
+@media (max-width: 980px) {
+  .work { grid-template-columns: minmax(0, 1fr); gap: 18px; padding-top: 14px; }
+  .cap { min-height: 0; }
+  .cap p { max-width: none; }
+  .keys { display: none; }
+}
+@media (max-width: 760px) {
+  .bar { grid-template-columns: auto auto auto auto auto minmax(0, 1fr); grid-template-areas: "prev next motion restart theme time" "track track track track track track"; gap: 6px 8px; }
+  #prev { grid-area: prev; } #next { grid-area: next; }
+  #motion { grid-area: motion; } #restart { grid-area: restart; } #theme { grid-area: theme; }
+  #time { grid-area: time; justify-self: end; }
+  .track { grid-area: track; height: 26px; gap: 5px; }
+  .seg { height: 18px; padding: 6px 0; }
+  .keys.touch { display: block; }
+}
+@media (max-width: 672px) {
+  #cv { min-width: 0; }
+  .cvscroll { margin-inline: calc(-1 * var(--pad)); border-radius: 0; border-left: 0; border-right: 0; }
+  .chaptoggle { display: block; }
+  .chapters { display: none; }
+  .side.open .chapters { display: grid; }
+  .app { padding-block-end: 24px; }
+  .top { padding-block: 12px 10px; gap: 8px 16px; }
+  .brand h1 { font-size: 1.32rem; }
+  .brand p { font-size: 0.8rem; }
+  .facts { gap: 6px 14px; }
+  .facts dt { font-size: 0.55rem; }
+  .facts dd { font-size: 0.8rem; }
+  .bigplay { left: 10px; bottom: 10px; font-size: 0.78rem; padding: 0.55rem 0.9rem; }
+  .cap h2 { font-size: 1.26rem; }
+  .cap p { font-size: 0.94rem; }
+  .cap p.files { font-size: 0.64rem; }
+  .chapters button { padding: 9px 4px 10px; }
+  .cap { min-height: 0; gap: 5px; }
+}
+@media (orientation: landscape) and (max-height: 560px) and (max-width: 1024px) {
+  .app { padding-inline: 0; padding-block: 0 24px; max-width: none; }
+  .top, .keys { display: none; }
+  .work { grid-template-columns: minmax(0, 1fr); gap: 0; padding-top: 0; }
+  .stage { height: 100svh; flex-direction: row; display: flex; align-items: center; justify-content: center; gap: 8px; }
+  .cvscroll { border: 0; border-radius: 0; background: none; overflow: visible; margin-inline: 0; }
+  #cv { width: auto; min-width: 0; height: min(100vh, calc((100vw - 64px) * 9 / 16)); height: min(100svh, calc((100svw - 64px) * 9 / 16)); }
+  .bar { display: flex; flex-direction: column; align-items: center; gap: 8px; width: 48px; }
+  .track { display: none; }
+  .time { font-size: 0.6rem; line-height: 1.3; text-align: center; white-space: normal; }
+  .side { padding-inline: var(--pad); padding-top: 16px; }
+  .chaptoggle, .keys.touch { display: none; }
+  .chapters { display: grid; }
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <div class="brand">
+      <span class="eyebrow">SGLang SM90 Optimization Stack · 8× NVIDIA H200 · PR #1–#5 + Experimental L3 PR #7</span>
+      <h1>Mistral Large 4 in Motion</h1>
+      <p>Every SM90 kernel and runtime mechanism bringing Mistral-Large-4-1T-A52B-NVFP4 + DSpark to 8× H200 (zero extra flags on default serving; optional BF16 KL-PASS &amp; HiCache flags).</p>
+    </div>
+    <dl class="facts">
+      <div><dt>Model</dt><dd>Mistral-Large-4-1T-A52B-NVFP4 + DSpark</dd></div>
+      <div><dt>Hardware</dt><dd>8× H200 SXM (SM90, TP8)</dd></div>
+      <div><dt>Serving Waterfall</dt><dd><span class="hi">1.912× geomean</span> <span class="sub">(1.847× BF16 KL-PASS)</span></dd></div>
+      <div><dt>AgentX-256k</dt><dd><span class="hi">1.755× C=1–32</span> <span class="sub">(2.163× all 6)</span></dd></div>
+      <div><dt>Verification</dt><dd>GSM8K 96.06% vs 96.59% · T=1.0 PASS · KL PASS (BF16)</dd></div>
+    </dl>
+  </header>
+
+  <main class="work">
+    <section class="stage" aria-label="Film">
+      <div class="cvscroll">
+        <canvas id="cv" role="img" aria-label="Animated technical slides of the Mistral Large 4 SM90 optimization stack; the caption beside it describes each slide"></canvas>
+        <div class="picktext" id="picktext" contenteditable="false" spellcheck="false"><div id="pickinner"></div></div>
+      </div>
+      <div class="bar">
+        <button class="navbtn" id="prev" type="button" aria-label="Previous slide" title="Previous slide (←)"><svg viewBox="0 0 14 14"><path d="M9.5 1.5 4 7l5.5 5.5z"/></svg><span>Prev</span></button>
+        <div class="track" id="track" role="group" aria-label="Slides, grouped by chapter"></div>
+        <button class="navbtn primary" id="next" type="button" aria-label="Next slide or complete animation" title="Complete slide / Next slide (→)"><span id="next-lbl">Next</span><svg viewBox="0 0 14 14"><path d="M4.5 1.5 10 7l-5.5 5.5z"/></svg></button>
+        <span class="time" id="time"></span>
+        <button class="ib" id="motion" type="button" aria-label="Freeze slide motion" title="Freeze / resume motion on this slide (P)"></button>
+        <button class="ib" id="restart" type="button" aria-label="Replay slide animation" title="Replay slide entrance (R)"><svg viewBox="0 0 14 14"><path d="M7 2.4V0L3.2 3.3 7 6.6V4.1a3.6 3.6 0 1 1-3.6 3.6H1.7A5.3 5.3 0 1 0 7 2.4z"/></svg></button>
+        <button class="ib" id="theme" type="button" aria-label="Toggle light/dark theme" title="Toggle light / dark theme (T)"></button>
+      </div>
+      <span class="keys">→ complete slide / next · ← previous (complete) · P freeze / resume motion · R replay · T light / dark</span>
+      <span class="keys touch">swipe ← → or tap Prev / Next · tap freeze icon to hold frame · Chapters to jump</span>
+    </section>
+    <aside class="side">
+      <div class="cap" aria-live="polite">
+        <span class="eyebrow" id="cap-k"></span>
+        <h2 id="cap-h"></h2>
+        <p id="cap-p"></p>
+        <p class="files" id="cap-f"></p>
+      </div>
+      <button class="chaptoggle" id="chaptoggle" type="button" aria-expanded="false" aria-controls="chapters">Chapters</button>
+      <ol class="chapters" id="chapters" aria-label="Chapters"></ol>
+    </aside>
+  </main>
+</div>
+
+<script>
+(() => {
+"use strict";
+
+// ---------------------------------------------------------------- drawing helpers (stage is 960 x 540 logical units)
+const W = 960, H = 540;
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const lerp = (a, b, k) => a + (b - a) * k;
+const ease = u => (u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2);
+const FONT = {
+  disp: '"Archivo","Helvetica Neue",Arial,sans-serif',
+  mono: '"JetBrains Mono",ui-monospace,Menlo,Consolas,monospace',
+  body: '"Source Serif 4",Georgia,"Times New Roman",serif',
+};
+const C = {}, S = { b: 0, u: 1, t: 0 };
+let grab = null;
+let ctx = null;
+const col = c => C[c] || c;
+const STRETCH = "fontStretch" in CanvasRenderingContext2D.prototype;
+const setFont = o => {
+  const f = o.font || "disp";
+  ctx.font = `${o.weight ?? 500} ${o.size ?? 13}px ${FONT[f]}`;
+  if (STRETCH) ctx.fontStretch = o.stretch || (f === "disp" ? "semi-condensed" : "normal");
+};
+const plen = pts => {
+  let L = 0;
+  for (let i = 1; i < pts.length; i++) L += Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+  return L;
+};
+const along = (pts, f) => {
+  let d = clamp(f) * plen(pts);
+  for (let i = 1; i < pts.length; i++) {
+    const l = Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+    if (d <= l || i === pts.length - 1) {
+      const k = l ? clamp(d / l) : 0;
+      return [lerp(pts[i - 1][0], pts[i][0], k), lerp(pts[i - 1][1], pts[i][1], k)];
+    }
+    d -= l;
+  }
+  return pts[0];
+};
+const stroke = o => {
+  ctx.strokeStyle = col(o.color || o.stroke || "edge");
+  ctx.lineWidth = o.lw ?? 1.5;
+  ctx.setLineDash(o.dash || []);
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+};
+const N = v => Math.round(v).toLocaleString("en-US");
+
+const g = {
+  W, H, clamp, lerp, ease, along,
+  on(b, a = 0, z = 1) { if (S.b < b) return 0; if (S.b > b) return 1; return ease(clamp((S.u - a) / (z - a))); },
+  span(b0, b1) { return g.on(b0, 0, 0.28) * (b1 == null ? 1 : 1 - g.on(b1, 0, 0.24)); },
+  seg(a, z) { return ease(clamp((S.u - a) / (z - a))); },
+  wave(period = 2, phase = 0) { return 0.5 - 0.5 * Math.cos(2 * Math.PI * (S.t / period + phase)); },
+  saw(period = 2, phase = 0) { return (((S.t / period + phase) % 1) + 1) % 1; },
+  box(x, y, w, h, o = {}) {
+    const a = o.a ?? 1; if (a <= 0.004 || w <= 0 || h <= 0) return;
+    ctx.beginPath(); ctx.roundRect(x, y, w, h, Math.min(o.r ?? 6, w / 2, h / 2));
+    if (o.fill) { ctx.globalAlpha = a * (o.fa ?? 1); ctx.fillStyle = col(o.fill); ctx.fill(); }
+    if (o.stroke) { ctx.globalAlpha = a * (o.sa ?? 1); stroke(o); ctx.strokeStyle = col(o.stroke); ctx.stroke(); ctx.setLineDash([]); }
+    ctx.globalAlpha = 1;
+  },
+  dot(x, y, r, o = {}) {
+    const a = o.a ?? 1; if (a <= 0.004 || r <= 0) return;
+    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2);
+    if (o.fill !== null) { ctx.globalAlpha = a * (o.fa ?? 1); ctx.fillStyle = col(o.fill || "ink"); ctx.fill(); }
+    if (o.stroke) { ctx.globalAlpha = a; stroke(o); ctx.strokeStyle = col(o.stroke); ctx.stroke(); ctx.setLineDash([]); }
+    ctx.globalAlpha = 1;
+  },
+  text(str, x, y, o = {}) {
+    const a = o.a ?? 1; if (a <= 0.004) return 0;
+    ctx.globalAlpha = a; ctx.fillStyle = col(o.color || "ink"); setFont(o);
+    ctx.textAlign = o.align || "left"; ctx.textBaseline = o.base || "alphabetic";
+    ctx.fillText(String(str), x, y);
+    if (grab) grab.push([String(str), x, y, o]);
+    const w = ctx.measureText(String(str)).width; ctx.globalAlpha = 1; return w;
+  },
+  wrap(str, x, y, maxW, lh, o = {}) {
+    if ((o.a ?? 1) <= 0.004) return y;
+    setFont(o); let line = "", yy = y;
+    for (const w of String(str).split(" ")) {
+      const t = line ? line + " " + w : w;
+      if (line && ctx.measureText(t).width > maxW) { g.text(line, x, yy, o); setFont(o); line = w; yy += lh; }
+      else line = t;
+    }
+    if (line) g.text(line, x, yy, o);
+    return yy;
+  },
+  label(str, x, y, o = {}) { return g.text(String(str).toUpperCase(), x, y, { size: 10, font: "mono", color: "mute", weight: 600, ...o }); },
+  line(x1, y1, x2, y2, o = {}) {
+    const a = o.a ?? 1; if (a <= 0.004) return;
+    const k = o.k ?? 1; ctx.globalAlpha = a; stroke(o);
+    ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(lerp(x1, x2, k), lerp(y1, y2, k)); ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = 1;
+  },
+  poly(pts, o = {}) {
+    const a = o.a ?? 1; if (a <= 0.004 || pts.length < 2) return;
+    const k = o.k ?? 1, L = plen(pts) * k; let d = 0;
+    ctx.beginPath(); ctx.moveTo(pts[0][0], pts[0][1]);
+    for (let i = 1; i < pts.length; i++) {
+      const l = Math.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]);
+      if (d + l <= L + 1e-6) ctx.lineTo(pts[i][0], pts[i][1]);
+      else { const q = l ? (L - d) / l : 0; ctx.lineTo(lerp(pts[i - 1][0], pts[i][0], q), lerp(pts[i - 1][1], pts[i][1], q)); break; }
+      d += l;
+    }
+    ctx.globalAlpha = a; stroke(o); ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = 1;
+  },
+  arrow(x1, y1, x2, y2, o = {}) {
+    const a = o.a ?? 1; if (a <= 0.004) return;
+    const k = o.k ?? 1, ex = lerp(x1, x2, k), ey = lerp(y1, y2, k), hd = o.head ?? 7, an = Math.atan2(y2 - y1, x2 - x1);
+    g.line(x1, y1, ex - Math.cos(an) * hd * 0.6, ey - Math.sin(an) * hd * 0.6, { ...o, k: 1 });
+    ctx.globalAlpha = a; ctx.fillStyle = col(o.color || "edge"); ctx.beginPath(); ctx.moveTo(ex, ey);
+    ctx.lineTo(ex - hd * Math.cos(an - 0.42), ey - hd * Math.sin(an - 0.42));
+    ctx.lineTo(ex - hd * Math.cos(an + 0.42), ey - hd * Math.sin(an + 0.42));
+    ctx.closePath(); ctx.fill(); ctx.globalAlpha = 1;
+  },
+  flow(pts, o = {}) {
+    const a = o.a ?? 1; if (a <= 0.004) return;
+    const n = o.n ?? 6, sp = o.speed ?? 0.3, sz = o.size ?? 3;
+    ctx.fillStyle = col(o.color || "mem");
+    for (let i = 0; i < n; i++) {
+      const f = (((i / n + S.t * sp + (o.phase || 0)) % 1) + 1) % 1, p = along(pts, f);
+      ctx.globalAlpha = a * Math.min(1, 4 * f, 4 * (1 - f));
+      ctx.beginPath(); ctx.arc(p[0], p[1], sz, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  },
+  hatch(x, y, w, h, o = {}) {
+    const a = o.a ?? 1; if (a <= 0.004 || w <= 0 || h <= 0) return;
+    ctx.save(); ctx.beginPath(); ctx.rect(x, y, w, h); ctx.clip();
+    ctx.globalAlpha = a * (o.fa ?? 0.7); ctx.strokeStyle = col(o.color || "lat"); ctx.lineWidth = 1.2; ctx.setLineDash([]);
+    ctx.beginPath(); for (let d = -h; d < w; d += 7) { ctx.moveTo(x + d, y + h); ctx.lineTo(x + d + h, y); } ctx.stroke(); ctx.restore();
+  },
+  pill(str, x, y, o = {}) {
+    const a = o.a ?? 1; if (a <= 0.004) return 0;
+    const size = o.size ?? 10.5; setFont({ size, weight: 600, font: "mono" });
+    const w = ctx.measureText(String(str)).width + 16, h = size + 10;
+    const x0 = o.align === "center" ? x - w / 2 : o.align === "right" ? x - w : x;
+    g.box(x0, y - h / 2, w, h, { fill: o.color || "ink", fa: o.solid ? 1 : 0.16, r: h / 2, a });
+    g.text(str, x0 + 8, y + 0.5, { size, font: "mono", weight: 600, color: o.solid ? "#fff" : o.ink || "ink", base: "middle", a });
+    return w;
+  },
+  dim(x1, y, x2, str, o = {}) {
+    const a = o.a ?? 1; if (a <= 0.004) return;
+    const c = o.color || "mute";
+    g.line(x1, y, x2, y, { color: c, lw: 1.2, a }); g.line(x1, y - 4, x1, y + 4, { color: c, lw: 1.2, a }); g.line(x2, y - 4, x2, y + 4, { color: c, lw: 1.2, a });
+    g.text(str, (x1 + x2) / 2, y - 6, { size: o.size ?? 10.5, font: "mono", weight: 600, color: o.ink || "ink2", align: "center", a });
+  },
+  kbar(x, y, w, h, str, o = {}) {
+    const a = o.a ?? 1; if (a <= 0.004 || w <= 0) return;
+    g.box(x, y, w, h, { fill: o.color || "mem", fa: o.fa ?? 0.92, r: 4, a });
+    if (str && w > 28) g.text(str, x + 8, y + h / 2 + 0.5, { size: o.size ?? 10.5, font: "mono", weight: 600, color: o.ink || "#fff", base: "middle", a: a * (o.ta ?? 1) });
+  },
+  shift(dy, fn) { ctx.save(); ctx.translate(0, dy); fn(); ctx.restore(); },
+  card(x, y, w, h, title, o = {}) {
+    const a = o.a ?? 1; if (a <= 0.004) return;
+    g.box(x, y, w, h, { fill: "panel2", fa: 0.72, stroke: o.stroke || "line", lw: o.lw ?? 1.2, r: 8, a });
+    if (title) g.text(title, x + 14, y + 24, { size: o.tsize ?? 13.5, weight: 740, color: o.tcolor || "ink", a });
+  },
+  check(x, y, r, o = {}) {
+    const a = o.a ?? 1; if (a <= 0.004) return;
+    g.dot(x, y, r, { fill: o.color || "ok", a });
+    ctx.save(); ctx.globalAlpha = a; ctx.strokeStyle = "#fff"; ctx.lineWidth = 2; ctx.lineCap = "round"; ctx.lineJoin = "round";
+    ctx.beginPath(); ctx.moveTo(x - r * 0.42, y + r * 0.02); ctx.lineTo(x - r * 0.1, y + r * 0.34); ctx.lineTo(x + r * 0.44, y - r * 0.3); ctx.stroke();
+    ctx.restore();
+  },
+};
+
+// ---------------------------------------------------------------- film chapters (8 chapters, ~3m 21s)
+const F = [];
+const X0 = 60, X1 = 900;
+
+// 01 ---------------------------------------------------------------- Baseline & The SM90 Gap
+F.push({
+  name: "Baseline & SM90 Gap",
+  title: "Stock a9e4548768 on 8× H200",
+  files: "stock SGLang a9e4548768 · 8× H200 SXM (SM90, TP8) · 72 layers · E=128, top_k=4 · DSpark 3-layer draft",
+  beats: [
+    {
+      dur: 11,
+      h: "Upstream NVFP4 assumed Blackwell",
+      p: "Upstream cookbooks treated <code>Mistral-Large-4-1T-A52B-NVFP4</code> as Blackwell-only. On <b>8× NVIDIA H200 (SM90, TP8)</b>, our 5-PR stack delivers <b>1.912×</b> default serving throughput with zero extra flags (<b>1.847×</b> with <code>--dsa-prefill-backend flashmla_sparse</code> for strict KL PASS) and <b>2.163×</b> on AgentX-256k (with Host HiCache)."
+    },
+    {
+      dur: 12,
+      h: "Where Stock burns step time",
+      p: "In the <b>Stock <code>C=32</code> prefill trace</b> (<code>a9e4548768</code>), <b>Marlin MoE</b> takes <b>~39%</b> (<code>36.8–36.9%</code> routed + reduce/align/act), <b>DSA Attn &amp; Indexer</b> take <b>~36%</b>, unfused <b>AR + AddRMSNorm + FP8</b> takes <b>~13%</b> (rising after MoE/attention speedups), and <b>Other Linears / Small-M / Runtime</b> take <b>~12%</b> (100% total) — each targeted by a separable PR."
+    },
+  ],
+  draw(g, s) {
+    // Beat 0: Headline + animated 8x H200 SXM topology
+    const a0 = 1 - g.on(1, 0, 0.28);
+    if (a0 > 0) {
+      const k = s.b ? 1 : g.seg(0.06, 0.58);
+      const vSrv = g.lerp(1, 1.912, k), vAg = g.lerp(1, 2.163, k);
+      g.label("Mistral-Large-4-1T-A52B-NVFP4 + DSpark · 8× H200 SXM (SM90, TP8)", X0, 74, { a: a0 });
+      g.text(vSrv.toFixed(2) + "×", 56, 206, { size: 132, weight: 800, stretch: "condensed", color: "ok", a: a0 });
+      g.text("serving waterfall geomean  (1.847× BF16 KL-PASS)", X0, 246, { size: 15, weight: 650, color: "ink2", a: a0 });
+
+      const bw = 188;
+      g.text("Stock", X0, 294, { size: 13, weight: 700, color: "ink2", a: a0 });
+      g.kbar(124, 276, bw, 26, "1.00×  (128.1 out/GPU)", { color: "s0", a: a0 });
+      g.text("Ours", X0, 334, { size: 13, weight: 700, color: "ok", a: a0 });
+      g.kbar(124, 316, bw * vSrv, 26, vSrv.toFixed(3) + "×  (244.9 out/GPU)", { color: "ok", a: a0 });
+      g.text("AgentX", X0, 374, { size: 13, weight: 700, color: "mem", a: a0 });
+      g.kbar(124, 356, bw * vAg, 26, vAg.toFixed(3) + "×  (27.47 out/GPU · 256k)", { color: "mem", a: a0 });
+
+      // Animated 8x H200 topology on the right
+      const gx0 = 590, gy0 = 96;
+      g.box(gx0 - 16, gy0 - 14, 326, 206, { fill: "panel2", fa: 0.55, stroke: "line", lw: 1.2, r: 10, a: a0 });
+      g.label("NVLink-4 / NVLS Fabric · TP8", gx0, gy0 + 4, { color: "net", a: a0 });
+      // NVLink bus lines
+      g.line(gx0 + 36, gy0 + 88, gx0 + 270, gy0 + 88, { color: "net", lw: 2.5, a: a0 * 0.45 });
+      g.flow([[gx0 + 36, gy0 + 88], [gx0 + 270, gy0 + 88]], { n: 6, speed: 0.25, color: "net", size: 2.4, a: a0 });
+      g.flow([[gx0 + 270, gy0 + 88], [gx0 + 36, gy0 + 88]], { n: 6, speed: 0.25, color: "net", size: 2.4, phase: 0.5, a: a0 });
+
+      for (let i = 0; i < 8; i++) {
+        const colI = i % 4, rowI = i >> 2;
+        const x = gx0 + colI * 76, y = gy0 + 18 + rowI * 86;
+        g.box(x, y, 66, 62, { fill: "panel", stroke: "edge", lw: 1.2, r: 7, a: a0 });
+        for (let m = 0; m < 12; m++) {
+          const act = 0.22 + 0.72 * g.wave(1.4 + (m % 4) * 0.28, i * 0.13 + m * 0.09);
+          g.box(x + 8 + (m % 4) * 13, y + 8 + Math.floor(m / 4) * 11, 10, 8, { fill: "ok", fa: act, r: 2, a: a0 });
+        }
+        g.text("H200 #" + i, x + 33, y + 55, { size: 9, font: "mono", weight: 600, color: "ink2", align: "center", a: a0 });
+      }
+      g.text("72 layers (71 MoE · E=128, top_k=4)", gx0 - 14, 326, { size: 11.5, font: "mono", weight: 600, color: "ink", a: a0 });
+      g.text("DSpark 3-layer draft · G=4 verify tokens", gx0 - 14, 345, { size: 11, font: "mono", color: "ink2", a: a0 });
+      g.text("141 GB HBM3e · 0 extra flags (default serving)", gx0 - 14, 364, { size: 11, font: "mono", color: "mute", a: a0 });
+
+      const ab = a0 * g.on(0, 0.55, 0.85);
+      g.box(X0, 412, 840, 74, { fill: "panel2", fa: 0.7, stroke: "line", lw: 1.2, r: 8, a: ab });
+      g.label("Day-1 Checkpoint Scale Probe · All 27,264 Routed Expert Matrices (71 × 128 × 3)", X0 + 16, 434, { color: "ok", a: ab });
+      g.text("E4M3 scales span [3.25, 448.0] · 0 subnormals · max/min ≤ 137.85 · 100% exact SM90 W4A16 representability", X0 + 16, 460, { size: 12.5, font: "mono", weight: 600, color: "ink", a: ab });
+      g.text("Same BF16 activations & FP32 accumulation as stock Marlin · Stock remains fallback via per-PR kill switches", X0 + 16, 478, { size: 10.5, font: "mono", color: "mute", a: ab });
+    }
+
+    // Beat 1: Stock C=32 prefill trace breakdown bar (39+36+13+12=100%) + 5 bottleneck-to-PR cards
+    const a1 = g.on(1, 0.14, 0.36);
+    if (a1 > 0) {
+      g.label("Stock C=32 Prefill Trace · a9e4548768 on 8× H200 (TP8) · 39% + 36% + 13% + 12% = 100%", X0, 76, { a: a1 });
+      const segsBar = [
+        { pct: 0.39, stat: "~39%", lab: "Marlin MoE (36.8–36.9% + glue)", color: "cmp", cards: [0] },
+        { pct: 0.36, stat: "~36%", lab: "DSA Attn & Indexer", color: "mem", cards: [1] },
+        { pct: 0.13, stat: "~13%", lab: "AR+Norm+FP8", color: "net", cards: [2] },
+        { pct: 0.12, stat: "~12%", lab: "Other/Runtime", color: "lat", cards: [3, 4] },
+      ];
+      const parts = [
+        { lab: "Marlin MoE", stat: "~39%", color: "cmp", pr: "PR #1", fix: "Persistent SM90 XDEC MoE (+25.7%)" },
+        { lab: "DSA Attn & Indexer", stat: "~36%", color: "mem", pr: "PR #2", fix: "Union-4 verify + P2P AllGatherV (+21.5%)" },
+        { lab: "AR + Norm + FP8", stat: "~13%", color: "net", pr: "PR #3", fix: "Fused NVLS pull/push epilogue (-37% TTFT)" },
+        { lab: "Other / Small-M", stat: "in ~12%", color: "lat", pr: "PR #4", fix: "Hopper MLA BMM + FP8 GEMV (+20.7% C=1)" },
+        { lab: "Runtime & Hook", stat: "in ~12%", color: "s0", pr: "PR #5", fix: "Alt-stream + SSMax + DSpark FP8 hook" },
+      ];
+      const bx = X0, bw = 840, by = 92, bh = 58;
+      g.box(bx, by, bw, bh, { fill: "panel2", stroke: "line", lw: 1.2, r: 8, a: a1 });
+      let curX = bx + 4;
+      const grow = g.on(1, 0.18, 0.55);
+      segsBar.forEach((p, i) => {
+        const w = (bw - 8 - (segsBar.length - 1) * 4) * p.pct * grow;
+        const pa = a1 * g.on(1, 0.16 + i * 0.05, 0.36 + i * 0.05);
+        g.box(curX, by + 4, w, bh - 8, { fill: p.color, fa: 0.9, r: 5, a: pa });
+        if (w > 86) {
+          g.text(p.stat, curX + w / 2, by + 26, { size: 13.5, font: "mono", weight: 700, color: "#fff", align: "center", a: pa });
+          g.text(p.lab, curX + w / 2, by + 43, { size: 9, font: "mono", weight: 600, color: "#fff", align: "center", a: pa * 0.92 });
+        } else if (w > 30) {
+          g.text(p.stat, curX + w / 2, by + 34, { size: 11, font: "mono", weight: 700, color: "#fff", align: "center", a: pa });
+        }
+        const barCx = curX + w / 2;
+        p.cards.forEach(ci => {
+          const cardCx = X0 + ci * 171 + 78;
+          const ca = a1 * g.on(1, 0.42 + ci * 0.06, 0.62 + ci * 0.06);
+          const colC = parts[ci].color;
+          g.poly([[barCx, by + bh], [barCx, 172], [cardCx, 172], [cardCx, 194]], { color: colC, lw: 1.4, a: ca * 0.7 });
+          g.flow([[barCx, by + bh], [barCx, 172], [cardCx, 172], [cardCx, 194]], { n: 2, speed: 0.45, color: colC, size: 2.3, phase: ci * 0.18, a: ca });
+        });
+        curX += w + 4;
+      });
+
+      // 5 vertical PR cards
+      parts.forEach((p, i) => {
+        const cx = X0 + i * 171, cy = 196, cw = 156, ch = 266;
+        const ca = a1 * g.on(1, 0.44 + i * 0.06, 0.64 + i * 0.06);
+        const oa = a1 * g.on(1, 0.64 + i * 0.05, 0.82 + i * 0.05);
+        g.box(cx, cy, cw, ch, { fill: "panel2", fa: 0.75, stroke: "line", lw: 1.2, r: 8, a: ca });
+        g.box(cx, cy, cw, 5, { fill: p.color, r: 3, a: ca });
+        g.label(p.pr, cx + 12, cy + 26, { color: p.color, a: ca });
+        g.text(p.stat, cx + cw - 12, cy + 26, { size: 10, font: "mono", weight: 700, color: "ink2", align: "right", a: ca });
+        g.wrap(p.lab, cx + 12, cy + 50, cw - 24, 17, { size: 14, weight: 760, a: ca });
+
+        // Mini stock-problem glyph inside card
+        const gy = cy + 92;
+        if (i === 0) {
+          [[0, 26], [34, 14], [56, 26], [90, 18]].forEach(([dx, ww], k) => {
+            g.box(cx + 12 + dx, gy + 10, ww, 16, { fill: "s0", r: 3, a: ca });
+            if (k) g.box(cx + 12 + dx - 5, gy + 12, 3, 12, { fill: "lat", r: 1, a: ca * (0.4 + 0.6 * g.wave(1.3, k / 4)) });
+          });
+          g.text("36.8–36.9% + glue", cx + 12, gy + 44, { size: 9.5, font: "mono", color: "mute", a: ca });
+        } else if (i === 1) {
+          for (let k = 0; k < 4; k++) {
+            g.box(cx + 12 + k * 33, gy + 6, 26, 22, { fill: "mem", fa: 0.35 + 0.4 * g.wave(1.6, k / 4), stroke: "mem", lw: 1, r: 3, a: ca });
+          }
+          g.text("4× KV page reads", cx + 12, gy + 44, { size: 9.5, font: "mono", color: "mute", a: ca });
+        } else if (i === 2) {
+          ["AR", "RN", "FP8"].forEach((t, k) => {
+            g.box(cx + 12 + k * 44, gy + 8, 36, 18, { fill: "s0", r: 3, a: ca });
+            g.text(t, cx + 30 + k * 44, gy + 20, { size: 9, font: "mono", weight: 600, color: "#fff", align: "center", a: ca });
+          });
+          g.text("3 HBM round-trips", cx + 12, gy + 44, { size: 9.5, font: "mono", color: "mute", a: ca });
+        } else if (i === 3) {
+          g.box(cx + 12, gy + 6, 130, 24, { stroke: "edge", dash: [3, 3], lw: 1.1, r: 3, a: ca });
+          g.box(cx + 12, gy + 6, 130, 6, { fill: "lat", r: 2, a: ca });
+          g.text("skinny M · 284 topk", cx + 12, gy + 44, { size: 9.5, font: "mono", color: "mute", a: ca });
+        } else {
+          for (let k = 0; k < 5; k++) g.box(cx + 12 + k * 26, gy + 10, 20, 14, { fill: "s0", r: 2, a: ca });
+          g.text("serial glue + flags", cx + 12, gy + 44, { size: 9.5, font: "mono", color: "mute", a: ca });
+        }
+
+        // Ours green box at bottom
+        g.box(cx + 8, cy + 166, cw - 16, 90, { fill: "ok", fa: 0.14, stroke: "ok", lw: 1.2, r: 6, a: oa });
+        g.label("Ours", cx + 16, cy + 184, { color: "ok", a: oa });
+        g.wrap(p.fix, cx + 16, cy + 202, cw - 32, 15, { size: 11.5, weight: 680, color: "ink", a: oa });
+      });
+
+      g.text("Stock C=32 prefill trace: Marlin MoE ~39% (36.8–36.9% routed+glue) · DSA ~36% · AR+Norm+FP8 ~13% · Other Linears/Small-M/Runtime ~12%", X0, 494, { size: 9.5, font: "mono", color: "mute", a: a1 * g.on(1, 0.82, 1) });
+    }
+  },
+});
+
+// 02 ---------------------------------------------------------------- PR #1: Persistent SM90 NVFP4 W4A16 XDEC MoE
+F.push({
+  name: "PR #1 · XDEC MoE",
+  title: "+25.7% geomean · 1 persistent launch",
+  files: "kda_kernels/sm90_nvfp4_w4a16_moe/include/flashinfer/fused_moe/sm90_nvfp4_w4a16/{decode,prefill}.cuh · modelopt_quant.py · deepseek_v2.py · FlashInfer PR #1 & SGLang PR #6 (CPU-tested drafts)",
+  beats: [
+    {
+      dur: 12,
+      h: "Stock Marlin vs Persistent SM90 XDEC",
+      p: "Stock Marlin runs each NVFP4 MoE layer as separate <code>gate/up</code>, <code>SiLU</code>, <code>down</code>, and <code>shared-expert add</code> launches with HBM round-trips between every stage. XDEC (<code>E_local &lt;= 160</code>, <code>NT=4</code> decode) fuses all four into <b>1 persistent SM90 launch</b>, lifting serving geomean from <b>128.1 → 161.0 out/GPU (+25.7%)</b>."
+    },
+    {
+      dur: 12,
+      h: "Exact load-time repack & FlashInfer draft split",
+      p: "At model load, all <b>27,264</b> routed expert matrices (<code>71 × 128 × 3</code>) are re-encoded once into SM90 XDEC — verified across all matrices with <b>non-zero E4M3 scales in <code>[3.25, 448.0]</code>, <code>max/min &lt;= 137.85 &lt;= 224</code> (fits XDEC E4M3 re-encoding)</b> — keeping identical <b>BF16 activations</b> and <b>FP32 accumulation</b> to Marlin. For upstreaming, companion FlashInfer PR <code>#1</code> (<code>#9837</code> ext) and thin SGLang PR <code>#6</code> (<b>+377 LOC</b>) are <b>CPU-tested drafts</b> (<code>7/7</code> + <code>49/49</code> CPU tests, not yet run live on GPU); all GPU numbers are from vendored PR #1."
+    },
+  ],
+  draw(g, s) {
+    // Beat 0: Stock Marlin vs Persistent SM90 XDEC timeline + speedup bars
+    const a0 = 1 - g.on(1, 0, 0.25);
+    if (a0 > 0) {
+      g.label("Stock · Marlin NVFP4 W4A16 · 1 of 71 MoE layers (E=128, top_k=4, H=6144, I_local=768)", X0, 74, { a: a0 });
+      g.box(X0, 84, 840, 74, { fill: "panel2", fa: 0.72, stroke: "line", lw: 1.1, r: 8, a: a0 });
+      const stOps = [
+        [72, 168, "gate / up W4A16"],
+        [278, 92, "SiLU·mul"],
+        [408, 168, "down W4A16"],
+        [614, 126, "shared-exp add"],
+      ];
+      stOps.forEach(([x, w, lab], i) => {
+        const oa = a0 * g.on(0, 0.05 + i * 0.08, 0.22 + i * 0.08);
+        g.kbar(x, 96, w, 30, lab, { color: "s0", a: oa });
+        if (i < stOps.length - 1) {
+          const hx = x + w + 4;
+          g.box(hx, 98, 30, 26, { fill: "lat", fa: 0.22, stroke: "lat", lw: 1, r: 4, a: oa });
+          g.text("HBM", hx + 15, 114, { size: 8.5, font: "mono", weight: 700, color: "lat", align: "center", a: oa });
+          g.flow([[x + w, 138], [x + w + 38, 138]], { n: 3, speed: 0.7, color: "mem", size: 2.2, phase: i * 0.2, a: oa });
+        }
+      });
+      g.text("4+ launches · 3 intermediate HBM round-trips · ~37–39% of Stock prefill GPU time", 72, 148, { size: 10.5, font: "mono", color: "ink2", a: a0 * g.on(0, 0.35, 0.52) });
+
+      // Ours XDEC row
+      const ao = a0 * g.on(0, 0.35, 0.54), ko = g.on(0, 0.45, 0.78), ta = a0 * g.on(0, 0.66, 0.82);
+      g.label("Ours · PR #1 · Persistent SM90 NVFP4 W4A16 XDEC (E_local <= 160, NT=4 decode)", X0, 186, { color: "ok", a: ao });
+      g.box(X0, 196, 840, 74, { fill: "panel2", fa: 0.72, stroke: "ok", sa: 0.45, lw: 1.2, r: 8, a: ao });
+      const xw = 456 * ko;
+      g.box(72, 208, xw, 32, { fill: "ok", fa: 0.94, r: 5, a: ao });
+      ["gate / up W4A16", "SiLU·mul", "down W4A16", "shared add"].forEach((t, i) => {
+        const cx = 72 + 57 + i * 114;
+        g.text(t, cx, 228, { size: 10, font: "mono", weight: 700, color: "#fff", align: "center", a: ta });
+        if (i) g.line(72 + i * 114, 213, 72 + i * 114, 235, { color: "#fff", lw: 1, a: ta * 0.45 });
+      });
+      // Scan pulse across the fused persistent kernel
+      if (ko > 0.9) {
+        const sx = 76 + 440 * g.saw(2.1);
+        g.box(sx, 208, 16, 32, { fill: "#fff", fa: 0.24, r: 3, a: ta });
+      }
+      g.text("1 persistent SM90 launch · registers/SMEM only", 544, 228, { size: 13, weight: 740, color: "ok", a: ta });
+      g.text("BF16 activations · FP32 acc · identical input/weight/accumulator precision to Marlin · kill: SGLANG_ENABLE_SM90_XDEC_MOE=0", 72, 258, { size: 10, font: "mono", color: "ink2", a: ta });
+
+      // Speedup comparison panel
+      const as = a0 * g.on(0, 0.62, 0.85);
+      g.card(X0, 294, 840, 212, "Serving Waterfall Impact · Stock (a9e4548768) → +PR1", { a: as });
+      const rows = [
+        ["6-pt Geomean", 128.11, 161.03, "+25.7%"],
+        ["C=16 (64 reqs)", 153.44, 205.66, "+34.0%"],
+        ["C=32 (64 reqs)", 222.49, 286.43, "+28.7%"],
+        ["C=64 (128 reqs)", 224.25, 283.31, "+26.3%"],
+      ];
+      const scale = 470 / 310;
+      const ks = g.on(0, 0.68, 0.94);
+      rows.forEach(([lab, st, ou, gain], i) => {
+        const y = 342 + i * 38;
+        g.text(lab, X0 + 18, y + 12, { size: 11.5, font: "mono", weight: 600, color: "ink", a: as });
+        g.box(206, y - 3, st * scale * ks, 11, { fill: "s0", r: 3, a: as });
+        g.text(st.toFixed(1), 212 + st * scale * ks, y + 6, { size: 9.5, font: "mono", color: "mute", a: as });
+        g.box(206, y + 11, ou * scale * ks, 13, { fill: "ok", r: 3, a: as });
+        g.text(ou.toFixed(1) + " out/GPU", 212 + ou * scale * ks, y + 21, { size: 10, font: "mono", weight: 700, color: "ink", a: as });
+        g.pill(gain, X1 - 18, y + 10, { align: "right", color: "ok", a: as });
+      });
+    }
+
+    // Beat 1: Exact load-time E4M3 scale repack + companion FlashInfer PR architecture
+    const a1 = g.on(1, 0.14, 0.36);
+    if (a1 > 0) {
+      g.label("Load-time exact E4M3 scale repack · all 27,264 routed expert matrices", X0, 74, { a: a1 });
+      g.label("Checkpoint NVFP4 weights", X0, 102, { a: a1 });
+      g.label("SM90 XDEC packed layout (same byte count)", X1, 102, { align: "right", color: "ok", a: a1 });
+
+      // Animated grid morph from left (X0) to right (632)
+      const cols = 16, rows = 6, cs = 16;
+      const morph = g.on(1, 0.2, 0.65);
+      for (let j = 0; j < rows; j++) {
+        for (let i = 0; i < cols; i++) {
+          if (j === 5 && i >= 6) continue;
+          g.box(X0 + i * cs, 114 + j * cs, 13, 13, { stroke: "line", lw: 1, r: 2, a: a1 * 0.85 });
+          g.box(644 + i * cs, 114 + j * cs, 13, 13, { stroke: "ok", sa: 0.4, lw: 1, r: 2, a: a1 * 0.85 });
+          const e = g.ease(g.clamp((morph * 1.35 - (15 - i) * 0.014 - j * 0.025) / 0.45));
+          const c = j < 4 ? "mem" : j === 4 ? "s5" : "s6";
+          const w = 13 * Math.max(0.15, Math.abs(Math.cos(Math.PI * e)));
+          const x = g.lerp(X0 + i * cs, 644 + i * cs, e) + (13 - w) / 2;
+          g.box(x, 114 + j * cs, w, 13, { fill: c, fa: 0.55 + 0.35 * ((i + j) % 3) / 2, r: 2, a: a1 });
+        }
+      }
+      const am = a1 * g.on(1, 0.45, 0.7);
+      // Center annotation stack (cleanly separated inside x=330..630 between left and right grids)
+      g.box(328, 114, 6, 10, { fill: "mem", r: 2, a: am });
+      g.text("E2M1 FP4 nibbles", 340, 123, { size: 10.5, font: "mono", weight: 700, color: "ink2", a: am });
+      g.text("WGMMA-ready register order", 340, 138, { size: 10, font: "mono", weight: 600, color: "ok", a: am });
+
+      g.box(328, 152, 6, 10, { fill: "s5", r: 2, a: am });
+      g.text("E4M3 block scales (non-zero)", 340, 161, { size: 10.5, font: "mono", weight: 700, color: "ink2", a: am });
+      g.text("[3.25, 448.0] · max/min <= 137.85 <= 224", 340, 176, { size: 10, font: "mono", weight: 600, color: "ok", a: am });
+      g.text("0 subnormals · fits XDEC E4M3 re-encoding", 340, 191, { size: 10, font: "mono", color: "ok", a: am });
+
+      g.box(328, 205, 6, 10, { fill: "s6", r: 2, a: am });
+      g.text("Global scales", 340, 214, { size: 10.5, font: "mono", weight: 700, color: "ink2", a: am });
+      g.text("BF16 / FP32 · 0 w1/w3 mismatches", 340, 229, { size: 10, font: "mono", weight: 600, color: "ok", a: am });
+
+      g.text("Repacked once in process_weights_after_loading · replaces raw weights in VRAM (single canonical copy)", 480, 260, { size: 14, weight: 760, align: "center", a: am });
+
+      // Bottom architecture split: FlashInfer PR #9837 extension + Thin SGLang PR #6 (CPU-tested drafts)
+      const ap = a1 * g.on(1, 0.58, 0.85);
+      g.label("Upstream Architecture Split (CPU-Tested Drafts — Not Yet Run Live on GPU)", X0, 294, { a: ap });
+
+      g.card(X0, 308, 404, 194, "Companion FlashInfer PR #1 (#9837 ext · Draft)", { a: ap, stroke: "mem" });
+      g.pill("CPU-tested draft · 49/49 CPU/AST checks", X0 + 14, 354, { color: "mem", a: ap });
+      g.wrap("Widens SM90 NVFP4 W4A16 XDEC kernels to E_local <= 160 (Mistral Large 4 E=128), adds NT=4 persistent decode tiling and fused shared-expert residual add.", X0 + 14, 384, 374, 17, { size: 12.5, color: "ink2", a: ap });
+      g.text("decode.cuh · prefill.cuh · not yet built/run live on GPU", X0 + 14, 480, { size: 10, font: "mono", color: "mute", a: ap });
+
+      g.arrow(468, 405, 492, 405, { color: "ok", lw: 2, a: ap });
+      g.flow([[468, 405], [492, 405]], { n: 2, speed: 0.9, color: "ok", size: 2.5, a: ap });
+
+      g.card(496, 308, 404, 194, "Thin SGLang Integration (PR #6 · Draft)", { a: ap, stroke: "ok" });
+      g.pill("+377 LOC · 0 vendored CUDA · 7/7 CPU tests", 510, 354, { color: "ok", a: ap });
+      g.wrap("Clean modelopt_quant.py load-time scale verification & repack plus deepseek_v2.py shared-expert add wiring. CPU-tested draft only; all GPU numbers come from vendored PR #1.", 510, 384, 374, 17, { size: 12.5, color: "ink2", a: ap });
+      g.text("modelopt_quant.py · deepseek_v2.py · not yet run live on GPU", 510, 480, { size: 10, font: "mono", color: "mute", a: ap });
+    }
+  },
+});
+
+// 03 ---------------------------------------------------------------- PR #2: SM90 DSA Union-4 Verify, Q8KV8 V3 Prefill & P2P AllGatherV
+F.push({
+  name: "PR #2 · DSA & P2P",
+  title: "+21.5% incr · +62% at C=48",
+  files: "sparse_mla_bf16_union_verify_sm90/ · sparse_mla_q8kv8_prefill_sm90/ · nvlink_allgatherv_pull.cuh · dsa_indexer.py · dsa_backend.py",
+  beats: [
+    {
+      dur: 13,
+      h: "Union-4 Verify eliminates the C=48/64 cliff",
+      p: "DSpark's <code>G=4</code> verify tokens share heavily overlapping <code>topk=2048</code> BF16 KV pages. Stock FA3 fetches each shared page up to <b>4× from HBM</b>, hitting a cliff at <code>C=48/64</code> (<b>19.6 / 21.4 ms</b> TPOT). Our cooperative <code>B_K=64</code> SM90 union-4 kernel deduplicates indices and loads each page <b>ONCE</b> (<b>11.5 / 12.0 ms</b> TPOT, <b>+62%</b> at <code>C=48</code>)."
+    },
+    {
+      dur: 12,
+      h: "TP-sharded Indexer + NVLink P2P AllGatherV",
+      p: "Stock runs the full DSA indexer redundantly on all 8 GPUs. PR #2 shards <b>1/8 of prefill tokens per rank</b> and gathers top-k index rows over direct <b>NVLink P2P pull AllGatherV</b>, paired with hoisted FA3 metadata and <b>Q8KV8 V3 union-8 FP8 prefill</b> (<code>flashmla_sparse_q8</code>) — together cutting <code>+PR2</code> TTFT by <b>-23% to -32%</b> at <code>C=16..64</code> (not P2P indexer alone; BF16 fallback passes strict KL)."
+    },
+  ],
+  draw(g, s) {
+    // Beat 0 (Beat A): Union-4 Verify dedup + C=48/64 cliff collapse
+    const a0 = 1 - g.on(1, 0, 0.25);
+    if (a0 > 0) {
+      g.label("Beat A · DSpark G=4 Verify Tokens Sharing topk=2048 BF16 KV Pages (BS >= 32)", X0, 72, { a: a0 });
+
+      // Left column: Stock 4x redundant reads vs Ours union-4 1x read
+      g.card(X0, 86, 486, 200, "Stock FA3 · Reads shared KV pages up to 4×", { a: a0, stroke: "line" });
+      g.card(X0, 302, 486, 206, "Ours · Cooperative B_K=64 SM90 Union-4 Verify", { a: a0 * g.on(0, 0.25, 0.45), stroke: "ok", tcolor: "ok" });
+
+      // Draw 8 KV pages in HBM on left of each card, 4 verify tokens on right
+      const pageHits = [1, 1, 0, 1, 1, 1, 0, 1];
+      // Stock panel
+      g.text("HBM BF16 KV pages", X0 + 16, 132, { size: 9.5, font: "mono", color: "mute", a: a0 });
+      g.text("4 verify tokens", X0 + 364, 132, { size: 9.5, font: "mono", color: "mute", a: a0 });
+      for (let p = 0; p < 8; p++) {
+        const px = X0 + 16 + (p % 4) * 34, py = 142 + Math.floor(p / 4) * 38;
+        g.box(px, py, 28, 28, { fill: pageHits[p] ? "mem" : "panel", fa: pageHits[p] ? 0.78 : 0.4, stroke: "mem", lw: 1.1, r: 4, a: a0 });
+        g.text("P" + p, px + 14, py + 18, { size: 9, font: "mono", weight: 700, color: pageHits[p] ? "#fff" : "mute", align: "center", a: a0 });
+      }
+      for (let t = 0; t < 4; t++) {
+        const ty = 142 + t * 30;
+        g.box(X0 + 368, ty, 98, 22, { fill: "s0", r: 4, a: a0 });
+        g.text("verify t" + t, X0 + 417, ty + 14.5, { size: 9.5, font: "mono", weight: 600, color: "#fff", align: "center", a: a0 });
+        // Redundant arrows from pages to each token
+        for (let r = 0; r < 3; r++) {
+          const sx = X0 + 150, sy = 152 + r * 24;
+          g.line(sx, sy, X0 + 364, ty + 11, { color: "lat", lw: 1, a: a0 * 0.35 });
+          g.flow([[sx, sy], [X0 + 364, ty + 11]], { n: 2, speed: 0.48, color: "lat", size: 2, phase: (t * 3 + r) * 0.11, a: a0 });
+        }
+      }
+      g.pill("up to 4× HBM traffic", X0 + 256, 266, { align: "center", color: "lat", a: a0 * g.on(0, 0.15, 0.35) });
+
+      // Ours union-4 panel
+      const ao = a0 * g.on(0, 0.28, 0.48);
+      g.text("HBM BF16 KV pages", X0 + 16, 348, { size: 9.5, font: "mono", color: "mute", a: ao });
+      for (let p = 0; p < 8; p++) {
+        const px = X0 + 16 + (p % 4) * 34, py = 358 + Math.floor(p / 4) * 38;
+        g.box(px, py, 28, 28, { fill: pageHits[p] ? "mem" : "panel", fa: pageHits[p] ? 0.85 : 0.3, stroke: "mem", lw: 1.1, r: 4, a: ao });
+        g.text("P" + p, px + 14, py + 18, { size: 9, font: "mono", weight: 700, color: pageHits[p] ? "#fff" : "mute", align: "center", a: ao });
+      }
+      // Single SMEM union tile in the middle
+      g.box(X0 + 194, 354, 120, 86, { fill: "ok", fa: 0.16, stroke: "ok", lw: 1.6, r: 7, a: ao });
+      g.text("dedup.cuh", X0 + 254, 376, { size: 10.5, font: "mono", weight: 700, color: "ok", align: "center", a: ao });
+      g.text("B_K=64 union", X0 + 254, 394, { size: 10, font: "mono", color: "ink", align: "center", a: ao });
+      g.text("load ONCE", X0 + 254, 412, { size: 11, font: "mono", weight: 700, color: "ok", align: "center", a: ao });
+      g.text("WGMMA · FP32 acc", X0 + 254, 429, { size: 8.5, font: "mono", color: "mute", align: "center", a: ao });
+      g.flow([[X0 + 148, 397], [X0 + 192, 397]], { n: 4, speed: 0.6, color: "mem", size: 2.5, a: ao });
+      g.arrow(X0 + 150, 397, X0 + 192, 397, { color: "mem", lw: 1.8, a: ao });
+
+      for (let t = 0; t < 4; t++) {
+        const ty = 348 + t * 28;
+        g.box(X0 + 368, ty, 98, 22, { fill: "ok", r: 4, a: ao });
+        g.text("verify t" + t, X0 + 417, ty + 14.5, { size: 9.5, font: "mono", weight: 600, color: "#fff", align: "center", a: ao });
+        g.arrow(X0 + 316, 397, X0 + 364, ty + 11, { color: "ok", lw: 1.3, head: 5, a: ao });
+      }
+      g.text("Same BF16 KV cache & FP32 acc · BF16 prefill passes KL (Q8KV8 FP8 = PR #5 default)", X0 + 16, 488, { size: 9.5, font: "mono", color: "ink2", a: ao });
+
+      // Right column: TPOT Cliff Chart (C=32, C=48, C=64)
+      const ac = a0 * g.on(0, 0.42, 0.68), kc = g.on(0, 0.48, 0.88);
+      g.card(566, 86, 334, 422, "Median TPOT Cliff (ms) · +PR1 → +PR2", { a: ac });
+      const OX = 612, OY = 376, PW = 264, PH = 224;
+      g.line(OX, OY, OX + PW, OY, { color: "edge", lw: 1.2, a: ac });
+      g.line(OX, OY, OX, OY - PH, { color: "edge", lw: 1.2, a: ac });
+      for (const v of [5, 10, 15, 20]) {
+        const yy = OY - (v / 24) * PH;
+        g.line(OX, yy, OX + PW, yy, { color: "line", lw: 1, a: ac });
+        g.text(v + "ms", OX - 6, yy + 3, { size: 9, font: "mono", color: "mute", align: "right", a: ac });
+      }
+      const pts = [
+        ["C=32", 9.70, 9.42, "+13.6%"],
+        ["C=48", 19.6, 11.5, "+62.2%"],
+        ["C=64", 21.4, 12.0, "+59.3%"],
+      ];
+      pts.forEach(([lab, st, ou, gain], i) => {
+        const bx = OX + 22 + i * 84;
+        const hs = (st / 24) * PH * kc, ho = (ou / 24) * PH * kc;
+        g.box(bx, OY - hs, 26, hs, { fill: "s0", r: 4, a: ac });
+        g.text(i === 0 ? st.toFixed(2) : st.toFixed(1), bx + 13, OY - hs - 6, { size: 9.5, font: "mono", weight: 600, color: "ink2", align: "center", a: ac });
+        g.box(bx + 30, OY - ho, 26, ho, { fill: "ok", r: 4, a: ac });
+        g.text(i === 0 ? ou.toFixed(2) : ou.toFixed(1), bx + 43, OY - ho - 6, { size: 9.5, font: "mono", weight: 700, color: "ok", align: "center", a: ac });
+        g.text(lab, bx + 28, OY + 16, { size: 10, font: "mono", weight: 600, color: "ink", align: "center", a: ac });
+        g.pill(gain, bx + 28, OY + 38, { align: "center", color: "ok", size: 9.5, a: ac * g.on(0, 0.72, 0.92) });
+      });
+      g.box(584, 434, 10, 10, { fill: "s0", r: 2, a: ac }); g.text("Stock FA3 verify (+PR1)", 598, 443, { size: 9.5, font: "mono", color: "ink2", a: ac });
+      g.box(756, 434, 10, 10, { fill: "ok", r: 2, a: ac }); g.text("Ours union-4", 770, 443, { size: 9.5, font: "mono", weight: 600, color: "ok", a: ac });
+      g.text("Geomean +21.5% incr: 161.0 → 195.6 out/GPU", 584, 474, { size: 11.5, font: "mono", weight: 700, color: "ok", a: ac * g.on(0, 0.78, 0.96) });
+      g.text("Pills = out/GPU lift · 400 @ C=48 · 451 @ C=64", 584, 492, { size: 9.5, font: "mono", color: "mute", a: ac * g.on(0, 0.82, 1) });
+    }
+
+    // Beat 1 (Beat B): TP-Sharded Indexer + Direct NVLink P2P AllGatherV
+    const a1 = g.on(1, 0.14, 0.36);
+    if (a1 > 0) {
+      const kShard = g.on(1, 0.25, 0.62), kGather = g.on(1, 0.56, 0.86);
+      g.label("Beat B · DSA Indexer Compute & Direct NVLink P2P Pull AllGatherV (8× H200 TP8)", X0, 74, { a: a1 });
+      g.pill("1/8 indexer compute per rank", X1, 72, { align: "right", color: "ok", a: a1 * kShard });
+
+      // 8 GPU rank boxes
+      const CW = 105, BW = 86, BY = 112, BH = 152, SH = BH / 8;
+      for (let r = 0; r < 8; r++) {
+        const x = X0 + r * CW + 8;
+        // Full replicated box fades to dashed outline
+        g.box(x, BY, BW, BH, {
+          fill: "s0", fa: g.lerp(0.65, 0.06, kShard),
+          stroke: kShard > 0.5 ? "edge" : "s0", lw: 1.2, dash: kShard > 0.5 ? [4, 3] : null, r: 5, a: a1
+        });
+        // Rank's owned 1/8 slice lights up emerald
+        g.box(x + 2, BY + r * SH, BW - 4, SH, { fill: "ok", fa: 0.95, r: 3, a: a1 * kShard });
+        g.text("1/8", x + BW / 2, BY + r * SH + 13, { size: 9, font: "mono", weight: 700, color: "#fff", align: "center", a: a1 * kShard });
+        g.text("GPU " + r, x + BW / 2, BY + BH + 17, { size: 10, font: "mono", weight: 600, color: "ink2", align: "center", a: a1 });
+      }
+      g.text("Stock: all 8 GPUs redundantly score 100% of prefill tokens (8× wasted indexer FLOPs)", X0, 304, { size: 12.5, weight: 650, color: "ink2", a: a1 * (1 - kShard) });
+      g.text("Ours: each GPU scores 1/8 of tokens, then pulls peer top-k index rows directly over NVLink P2P", X0, 304, { size: 13, weight: 740, color: "ok", a: a1 * kShard });
+
+      // Direct NVLink P2P Pull AllGatherV bar
+      const by = 326;
+      g.box(X0, by, 840, 34, { fill: "net", fa: 0.16, stroke: "net", lw: 1.3, r: 8, a: a1 * kGather });
+      g.text("nvlink_allgatherv_pull.cuh · direct P2P pull (no NCCL host sync)", X0 + 14, by + 21, { size: 11, font: "mono", weight: 600, color: "net", a: a1 * kGather });
+      g.flow([[X0 + 440, by + 17], [X1 - 14, by + 17]], { n: 8, speed: 0.42, color: "net", size: 2.8, a: a1 * kGather });
+      g.flow([[X1 - 14, by + 17], [X0 + 440, by + 17]], { n: 8, speed: 0.42, color: "ok", size: 2.6, phase: 0.5, a: a1 * kGather });
+
+      // Bottom summary cards
+      const ab = a1 * g.on(1, 0.65, 0.9);
+      g.card(X0, 384, 266, 118, "+PR2 Prefill TTFT (C=16..64)", { a: ab, stroke: "ok" });
+      g.text("-23% to -32%", X0 + 14, 444, { size: 32, weight: 800, stretch: "condensed", color: "ok", a: ab });
+      g.text("q8 prefill + TP-sharded P2P indexer", X0 + 14, 470, { size: 9.5, font: "mono", color: "ink2", a: ab });
+      g.text("(combined +PR2, not P2P alone)", X0 + 14, 486, { size: 9.5, font: "mono", color: "mute", a: ab });
+
+      g.card(347, 384, 266, 118, "Hoisted FA3 Metadata", { a: ab });
+      g.text("1× per batch", 361, 444, { size: 30, weight: 800, stretch: "condensed", color: "mem", a: ab });
+      g.text("zero-copy slices · out of 72-layer loop", 361, 474, { size: 10.5, font: "mono", color: "ink2", a: ab });
+
+      g.card(634, 384, 266, 118, "Q8KV8 V3 Prefill", { a: ab });
+      g.text("Union-8 FP8", 648, 444, { size: 30, weight: 800, stretch: "condensed", color: "cmp", a: ab });
+      g.text("PR #5 default · BF16 fallback passes KL", 648, 474, { size: 10, font: "mono", color: "ink2", a: ab });
+    }
+  },
+});
+
+// 04 ---------------------------------------------------------------- PR #3: SM90 NVLS Pull/Push AR + AddRMSNorm + FP8 Quant
+F.push({
+  name: "PR #3 · NVLS Fusion",
+  title: "-24% to -37% TTFT · 1 fused kernel",
+  files: "fused_all_reduce/{pull,push}/ · custom_all_reduce.cuh · add_rmsnorm_fp8_group_quant.cuh · ml4_pull_ar_fusion.py · layernorm.py",
+  beats: [
+    {
+      dur: 12,
+      h: "3-launch HBM round-trip → 1 NVLS epilogue",
+      p: "Every layer executes two TP8 all-reduces followed by <code>AddRMSNorm</code> and 128-element E4M3 quantization — taking <b>~13%</b> of Stock <code>C=32</code> prefill GPU time (rising to a larger share after PR #1–#2 speed up MoE &amp; attention). PR #3 fuses <b>SM90 NVLS multicast + residual + FP32 RMSNorm + FP8 group quant</b> into a single launch (<code>CARv2 mc_out</code>)."
+    },
+    {
+      dur: 11,
+      h: "TTFT drops 24–37% at high concurrency",
+      p: "Enabling <b>NVLS multicast + <code>CARv2 mc_out</code> + fused AddRMSNorm/FP8 quant together</b> eliminates intermediate <code>[M, 6144]</code> BF16 HBM round-trips, cutting <code>+PR3</code> median TTFT by <b>-24% to -37%</b> across <code>C=16..64</code> (<b>835 → 528 ms</b> at <code>C=32</code>, <b>1,453 → 1,108 ms</b> at <code>C=64</code>) while preserving FP32 RMSNorm variance and exact 128-element E4M3 scales."
+    },
+  ],
+  draw(g, s) {
+    // Beat 0: Animated 8-GPU NVLS multicast ring + Stock 3-launch vs Ours 1-launch
+    const a0 = 1 - g.on(1, 0, 0.25);
+    if (a0 > 0) {
+      g.label("SM90 NVLink Multicast (NVLS) · 8-GPU Ring & Fused Epilogue", X0, 74, { a: a0 });
+
+      // Left: 8-GPU NVLS multicast ring (cx=206, cy=286, R=122)
+      const cx = 206, cy = 286, R = 114;
+      g.box(X0, 92, 294, 404, { fill: "panel2", fa: 0.65, stroke: "line", lw: 1.2, r: 10, a: a0 });
+      g.label("NVLS Multicast Switch", cx, 118, { align: "center", color: "net", a: a0 });
+      // Central NVLS multicast hub
+      const pulse = 26 + 4 * g.wave(1.6);
+      g.dot(cx, cy, pulse + 10, { fill: "net", fa: 0.14, a: a0 });
+      g.dot(cx, cy, pulse, { fill: "net", fa: 0.88, a: a0 });
+      g.text("NVLS", cx, cy + 4, { size: 10.5, font: "mono", weight: 700, color: "#fff", align: "center", a: a0 });
+
+      for (let i = 0; i < 8; i++) {
+        const ang = (i / 8) * Math.PI * 2 - Math.PI / 2;
+        const gx = cx + Math.cos(ang) * R, gy = cy + Math.sin(ang) * R;
+        g.line(gx, gy, cx, cy, { color: "net", lw: 1.4, a: a0 * 0.45 });
+        g.flow([[gx, gy], [cx, cy]], { n: 2, speed: 0.55, color: "net", size: 2.3, phase: i / 8, a: a0 });
+        g.flow([[cx, cy], [gx, gy]], { n: 2, speed: 0.55, color: "ok", size: 2.3, phase: i / 8 + 0.5, a: a0 * g.on(0, 0.35, 0.6) });
+        g.box(gx - 24, gy - 14, 48, 28, { fill: "panel", stroke: "edge", lw: 1.2, r: 6, a: a0 });
+        g.text("GPU " + i, gx, gy + 4, { size: 9.5, font: "mono", weight: 700, color: "ink", align: "center", a: a0 });
+      }
+      g.text("CARv2 mc_out · 32 MC blocks", cx, 464, { size: 10.5, font: "mono", weight: 600, color: "net", align: "center", a: a0 * g.on(0, 0.4, 0.65) });
+      g.text("144 TP8 boundaries / forward", cx, 482, { size: 9.5, font: "mono", color: "mute", align: "center", a: a0 });
+
+      // Right: Stock 3-launch HBM round-trip vs Ours single fused kernel
+      const rx = 376, rw = 524;
+      g.card(rx, 92, rw, 186, "Stock · 3 Launches + 3 HBM Trips (~13% Stock, rising post-PR2)", { a: a0 });
+      const steps = [
+        [rx + 16, 118, "AllReduce"],
+        [rx + 188, 132, "AddRMSNorm"],
+        [rx + 374, 132, "FP8 Group Quant"],
+      ];
+      steps.forEach(([x, w, lab], i) => {
+        const oa = a0 * g.on(0, 0.08 + i * 0.1, 0.25 + i * 0.1);
+        g.kbar(x, 140, w, 34, lab, { color: "s0", size: 10, a: oa });
+        if (i < 2) {
+          g.box(x + w + 8, 143, 38, 28, { fill: "lat", fa: 0.2, stroke: "lat", lw: 1, r: 4, a: oa });
+          g.text("HBM", x + w + 27, 161, { size: 9, font: "mono", weight: 700, color: "lat", align: "center", a: oa });
+          g.flow([[x + w, 190], [x + w + 54, 190]], { n: 3, speed: 0.65, color: "mem", size: 2.3, phase: i * 0.25, a: oa });
+        }
+      });
+      g.text("Writes & re-reads full [M, 6144] BF16 hidden state between every launch", rx + 16, 224, { size: 11.5, color: "ink2", a: a0 * g.on(0, 0.3, 0.5) });
+      g.pill("3 kernel launches · 6× HBM passes per boundary", rx + 16, 252, { color: "lat", a: a0 * g.on(0, 0.35, 0.55) });
+
+      // Ours fused card
+      const ao = a0 * g.on(0, 0.42, 0.65), ko = g.on(0, 0.5, 0.85), to = a0 * g.on(0, 0.72, 0.9);
+      g.card(rx, 298, rw, 198, "Ours · PR #3 · Single Fused SM90 NVLS Pull/Push Kernel", { a: ao, stroke: "ok", tcolor: "ok" });
+      g.box(rx + 16, 344, 492 * ko, 40, { fill: "ok", fa: 0.94, r: 6, a: ao });
+      ["NVLS Multicast", "+ Residual", "FP32 RMSNorm", "128-el E4M3 Quant"].forEach((t, i) => {
+        const tx = rx + 16 + 61.5 + i * 123;
+        g.text(t, tx, 368, { size: 10, font: "mono", weight: 700, color: "#fff", align: "center", a: to });
+        if (i) g.line(rx + 16 + i * 123, 350, rx + 16 + i * 123, 378, { color: "#fff", lw: 1, a: to * 0.45 });
+      });
+      if (ko > 0.9) g.box(rx + 20 + 470 * g.saw(2.0), 344, 18, 40, { fill: "#fff", fa: 0.24, r: 4, a: to });
+      g.text("Single HBM write: FP8 E4M3 activations + block scales + updated residual", rx + 16, 418, { size: 11.5, weight: 650, color: "ink", a: to });
+      g.text("Standalone fused AddRMSNorm+FP8 & RMSNorm+FP8 cover non-AR layers too", rx + 16, 440, { size: 10.5, font: "mono", color: "ink2", a: to });
+      g.pill("1 launch · in-register epilogue", rx + 16, 470, { color: "ok", size: 9.5, a: to });
+      g.pill("SGLANG_ENABLE_SM90_COMM_NORM_FUSION=0 → stock", rx + rw - 16, 470, { align: "right", color: "mem", size: 9, a: to });
+    }
+
+    // Beat 1: Median TTFT bar comparison + in-register 128-element E4M3 group scale visual
+    const a1 = g.on(1, 0.14, 0.36);
+    if (a1 > 0) {
+      g.label("+PR3 TTFT (-24% to -37%, C=16..64) · NVLS Multicast + CARv2 mc_out + Fused Norm/FP8 Together", X0, 74, { a: a1 });
+      const kb = g.on(1, 0.2, 0.65);
+
+      const ttftRows = [
+        { lab: "C=32 median TTFT", before: 835, after: 528, delta: "-36.8%", sub: "307 ms faster per prompt" },
+        { lab: "C=64 median TTFT", before: 1453, after: 1108, delta: "-23.7%", sub: "345 ms faster per prompt" },
+      ];
+      const maxMs = 1600, barMax = 560;
+      ttftRows.forEach((r, idx) => {
+        const y = 104 + idx * 134;
+        g.box(X0, y, 840, 114, { fill: "panel2", fa: 0.72, stroke: "line", lw: 1.2, r: 8, a: a1 });
+        g.text(r.lab, X0 + 18, y + 28, { size: 15, weight: 760, a: a1 });
+        g.pill(r.delta, X1 - 18, y + 24, { align: "right", color: "ok", solid: true, size: 11.5, a: a1 * g.on(1, 0.45, 0.65) });
+
+        // Before bar
+        const w0 = (r.before / maxMs) * barMax * kb;
+        g.text("Before", X0 + 18, y + 60, { size: 10.5, font: "mono", color: "ink2", a: a1 });
+        g.kbar(144, y + 44, w0, 22, r.before.toLocaleString("en-US") + " ms", { color: "s0", size: 10.5, a: a1 });
+
+        // After bar
+        const w1 = (r.after / maxMs) * barMax * kb;
+        g.text("PR #3", X0 + 18, y + 92, { size: 10.5, font: "mono", weight: 700, color: "ok", a: a1 });
+        g.kbar(144, y + 76, w1, 22, r.after.toLocaleString("en-US") + " ms", { color: "ok", size: 10.5, a: a1 });
+        g.text(r.sub, 156 + w1, y + 91, { size: 10.5, font: "mono", weight: 600, color: "ok", a: a1 * g.on(1, 0.55, 0.75) });
+      });
+
+      // Bottom visual: 128-element E4M3 in-register quantization strip
+      const aq = a1 * g.on(1, 0.52, 0.8);
+      g.card(X0, 382, 840, 124, "In-Register 128-Element FP8 E4M3 Group Quantization (H=6144 = 48 groups/row)", { a: aq });
+      for (let grp = 0; grp < 12; grp++) {
+        const gx = X0 + 18 + grp * 67;
+        const lit = 0.45 + 0.55 * g.wave(2.2, grp / 12);
+        g.box(gx, 424, 58, 28, { fill: "mem", fa: 0.25 + 0.55 * lit, stroke: "mem", lw: 1.1, r: 4, a: aq });
+        g.text("128 el", gx + 29, 442, { size: 9, font: "mono", weight: 600, color: "ink", align: "center", a: aq });
+        g.box(gx + 10, 458, 38, 16, { fill: "ok", fa: 0.88, r: 3, a: aq });
+        g.text("s" + grp, gx + 29, 469, { size: 8.5, font: "mono", weight: 700, color: "#fff", align: "center", a: aq });
+      }
+      g.text("Combined NVLS multicast + CARv2 mc_out + fused norm/FP8 quant · FP32 RMSNorm variance · exact 128-el E4M3", X0 + 18, 496, { size: 9.5, font: "mono", color: "mute", a: aq });
+    }
+  },
+});
+
+// 05 ---------------------------------------------------------------- PR #4: Small-M Hopper MLA BMM, Fused FP8 GEMV & 1-Group Softmax Top-K
+F.push({
+  name: "PR #4 · Small-M & TopK",
+  title: "+20.7% at C=1 · 284 → 71 topk launches",
+  files: "hopper_mla_bmm_bf16.cuh · hopper_fp8_block_gemv.cuh · tiny_gemm.py · topk.py · forward_mla.py · fp8_utils.py",
+  beats: [
+    {
+      dur: 13,
+      h: "Skinny B=8 MLA BMM & inline-quant FP8 GEMV",
+      p: "At decode/verify shapes (<code>M=4..128</code>), cuBLAS batched GEMM under-utilizes Hopper's 132 SMs on skinny <code>B=8</code> MLA projections (<code>q_nope</code>/<code>v_b_proj</code>). PR #4 adds a custom SM90 BF16 MLA BMM, expands <code>tiny_gemm</code>, and fuses inline FP8 quant directly into <code>hopper_fp8_block_gemv</code>."
+    },
+    {
+      dur: 11,
+      h: "71 MoE layers: 284 launches → 71 fused gates",
+      p: "<code>Mistral-Large-4</code> uses single-group softmax routing (<code>E=128, top_k=4, n_group=1</code>), which fell through to ~4 PyTorch launches per layer (<b>~284 launches/step</b>). Single-launch <code>moe_fused_gate</code> collapses them to <b>71</b>. Combined across full <b>PR #4</b> (with <code>FP8_BLOCK_GEMV=1</code>), <code>C=1</code> throughput rises <b>+20.7%</b> (<code>32.37 → 39.08 out/GPU</code>) and median TPOT drops <b>-17.0%</b> (<code>3.52 → 2.92 ms</code>)."
+    },
+  ],
+  draw(g, s) {
+    // Beat 0: Split-stage (a) Skinny B=8 MLA BMM saturating 132 Hopper SMs, (b) Inline-quant hopper_fp8_block_gemv
+    const a0 = 1 - g.on(1, 0, 0.25);
+    if (a0 > 0) {
+      g.label("Decode / Verify Small-M Micro-Kernels (M = 4..128 · SM90)", X0, 74, { a: a0 });
+
+      // Left card: Skinny B=8 MLA BMM saturating Hopper SMs
+      g.card(X0, 88, 412, 414, "(a) Skinny B=8 Hopper MLA BMM", { a: a0, stroke: "cmp" });
+      g.text("q_nope @ k_b_proj · attn_out @ v_b_proj · BF16 + FP32 acc", X0 + 14, 130, { size: 9.5, font: "mono", color: "mute", a: a0 });
+
+      // Stock cuBLAS SM grid (mostly idle)
+      const kSwap = g.on(0, 0.35, 0.68);
+      g.label("Stock torch.bmm · sparse SM wave", X0 + 14, 158, { a: a0 });
+      for (let i = 0; i < 44; i++) {
+        const sx = X0 + 14 + (i % 11) * 34, sy = 166 + Math.floor(i / 11) * 20;
+        const active = i < 8;
+        g.box(sx, sy, 28, 14, { fill: active ? "s0" : "panel", fa: active ? 0.95 : 0.7, stroke: "line", lw: 1, r: 3, a: a0 });
+      }
+      g.text("Only 8 batches → most of 132 SMs idle", X0 + 14, 260, { size: 10.5, font: "mono", color: "ink2", a: a0 });
+
+      // Ours SM90 Hopper MLA BMM grid (saturated!)
+      const ah = a0 * g.on(0, 0.3, 0.55);
+      g.label("Ours · hopper_mla_bmm_bf16.cuh · SM90 tiled", X0 + 14, 294, { color: "ok", a: ah });
+      for (let i = 0; i < 44; i++) {
+        const sx = X0 + 14 + (i % 11) * 34, sy = 302 + Math.floor(i / 11) * 20;
+        const wave = 0.55 + 0.45 * g.wave(1.5, i * 0.07);
+        g.box(sx, sy, 28, 14, { fill: "ok", fa: wave * kSwap, stroke: "ok", sa: 0.4, lw: 1, r: 3, a: ah });
+      }
+      g.text("K/N tiling increases SM utilization across Hopper's 132 SMs", X0 + 14, 398, { size: 10, font: "mono", weight: 600, color: "ok", a: ah });
+      g.pill("B=8 · M=1..128 · FP32 acc", X0 + 14, 434, { color: "ok", a: ah });
+      g.text("+ expanded tiny_gemm for skinny indexer projections", X0 + 14, 474, { size: 10, font: "mono", color: "ink2", a: ah });
+
+      // Right card: Inline-quant hopper_fp8_block_gemv
+      const ar = a0 * g.on(0, 0.15, 0.38);
+      g.card(490, 88, 410, 414, "(b) Inline-Quant hopper_fp8_block_gemv", { a: ar, stroke: "mem" });
+      g.text("q_a · wq_b · o_proj · shared MLP · indexer projections", 504, 130, { size: 9.5, font: "mono", color: "mute", a: ar });
+
+      // Stock 2-launch path
+      g.label("Stock fp8_block_gemm (2 launches)", 504, 160, { a: ar });
+      g.box(504, 170, 382, 102, { fill: "panel", stroke: "line", lw: 1.1, r: 6, a: ar });
+      g.kbar(516, 186, 118, 30, "BF16 → FP8 quant", { color: "s0", size: 9.5, a: ar });
+      g.box(642, 188, 36, 26, { fill: "lat", fa: 0.2, stroke: "lat", lw: 1, r: 4, a: ar });
+      g.text("HBM", 660, 205, { size: 8.5, font: "mono", weight: 700, color: "lat", align: "center", a: ar });
+      g.kbar(686, 186, 186, 30, "cuBLASLt FP8 GEMM", { color: "s0", size: 9.5, a: ar });
+      g.flow([[634, 232], [686, 232]], { n: 3, speed: 0.65, color: "mem", size: 2.2, a: ar });
+      g.text("Extra quant kernel + HBM round-trip per small-M linear", 516, 256, { size: 10, font: "mono", color: "ink2", a: ar });
+
+      // Ours 1-launch inline-quant GEMV
+      const af = a0 * g.on(0, 0.45, 0.72), kf = g.on(0, 0.52, 0.85);
+      g.label("Ours · BF16 in → inline E4M3 quant → FP8 GEMV", 504, 302, { color: "ok", a: af });
+      g.box(504, 312, 382, 118, { fill: "ok", fa: 0.1, stroke: "ok", lw: 1.3, r: 6, a: af });
+      g.box(516, 330, 358 * kf, 36, { fill: "ok", fa: 0.94, r: 5, a: af });
+      g.text("BF16 in", 566, 352, { size: 10, font: "mono", weight: 700, color: "#fff", align: "center", a: af });
+      g.line(614, 336, 614, 360, { color: "#fff", lw: 1, a: af * 0.5 });
+      g.text("inline 128-el E4M3", 686, 352, { size: 10, font: "mono", weight: 700, color: "#fff", align: "center", a: af });
+      g.line(760, 336, 760, 360, { color: "#fff", lw: 1, a: af * 0.5 });
+      g.text("FP8 GEMV", 818, 352, { size: 10, font: "mono", weight: 700, color: "#fff", align: "center", a: af });
+      g.text("0 standalone quant launches · FP32 accumulation", 516, 394, { size: 10.5, font: "mono", weight: 600, color: "ok", a: af });
+      g.text("Exact same 128-element E4M3 quantization scheme as stock", 516, 414, { size: 10, font: "mono", color: "ink2", a: af });
+      g.pill("1 launch · low-M decode speedup", 504, 462, { color: "ok", a: af });
+    }
+
+    // Beat 1: 71 MoE layers 284 -> 71 routing launches + C=1 TPOT 3.52 -> 2.92 ms
+    const a1 = g.on(1, 0.14, 0.36);
+    if (a1 > 0) {
+      g.label("(c) 1-Group Softmax MoE Routing · 71 MoE Layers (E=128, top_k=4, n_group=1)", X0, 74, { a: a1 });
+
+      // Stock: 284 fragmented PyTorch launches across 71 layers
+      g.box(X0, 88, 840, 108, { fill: "panel2", fa: 0.72, stroke: "line", lw: 1.2, r: 8, a: a1 });
+      g.text("Stock · ~284 PyTorch launches / step (4 per layer × 71 MoE layers)", X0 + 16, 112, { size: 13, weight: 720, color: "ink2", a: a1 });
+      const labels4 = ["softmax", "topk", "sum", "div"];
+      for (let lay = 0; lay < 8; lay++) {
+        const lx = X0 + 16 + lay * 76;
+        for (let op = 0; op < 4; op++) {
+          g.box(lx + op * 17, 126, 14, 28, { fill: op % 2 ? "s0" : "lat", fa: 0.85, r: 2, a: a1 });
+        }
+        g.text("L" + (lay + 1), lx + 32.5, 168, { size: 8.5, font: "mono", color: "mute", align: "center", a: a1 });
+      }
+      g.text("... × 71 layers", X1 - 18, 145, { size: 10.5, font: "mono", weight: 600, color: "mute", align: "right", a: a1 });
+      g.text("Launch sequence per layer: " + labels4.join(" → ") + " (unfused)", X0 + 16, 186, { size: 10, font: "mono", color: "ink2", a: a1 });
+
+      // Ours: 71 single-launch moe_fused_gate kernels
+      const ko = g.on(1, 0.25, 0.65);
+      g.box(X0, 214, 840, 108, { fill: "panel2", fa: 0.72, stroke: "ok", lw: 1.3, r: 8, a: a1 });
+      g.text("Ours · PR #4 · 71 single-launch moe_fused_gate kernels (-213 launches/step)", X0 + 16, 238, { size: 13, weight: 740, color: "ok", a: a1 });
+      for (let lay = 0; lay < 8; lay++) {
+        const lx = X0 + 16 + lay * 76;
+        const w = g.lerp(66, 36, ko);
+        g.box(lx, 252, w, 28, { fill: "ok", fa: 0.92, r: 4, a: a1 });
+        g.text("gate", lx + w / 2, 270, { size: 8.5, font: "mono", weight: 700, color: "#fff", align: "center", a: a1 });
+        g.text("L" + (lay + 1), lx + w / 2, 294, { size: 8.5, font: "mono", color: "ok", align: "center", a: a1 });
+      }
+      g.pill("-213 launches / step", X1 - 18, 266, { align: "right", color: "ok", solid: true, a: a1 * g.on(1, 0.45, 0.68) });
+      g.text("... × 71 layers", X1 - 18, 294, { size: 9.5, font: "mono", weight: 600, color: "ok", align: "right", a: a1 * g.on(1, 0.45, 0.68) });
+      g.text("SM90-only 1-group softmax MoE fused gate (E <= 512)", X0 + 16, 312, { size: 10, font: "mono", color: "ink2", a: a1 });
+
+      // Bottom latency & throughput callout
+      const ab = a1 * g.on(1, 0.55, 0.85), kb = g.on(1, 0.58, 0.9);
+      g.card(X0, 346, 412, 158, "Full PR #4 · C=1 Median TPOT (+PR3 → +PR4)", { a: ab, stroke: "ok" });
+      g.text("3.52 ms", X0 + 18, 410, { size: 32, weight: 800, stretch: "condensed", color: "ink2", a: ab });
+      g.arrow(X0 + 136, 398, X0 + 178, 398, { color: "ok", lw: 2.2, a: ab });
+      g.text(g.lerp(3.52, 2.92, kb).toFixed(2) + " ms", X0 + 190, 410, { size: 38, weight: 800, stretch: "condensed", color: "ok", a: ab });
+      g.box(X0 + 18, 434, 340, 14, { fill: "s0", r: 3, a: ab });
+      g.box(X0 + 18, 454, 340 * (2.92 / 3.52) * kb, 14, { fill: "ok", r: 3, a: ab });
+      g.text("Median TPOT -17.0% (3.52 → 2.92 ms) · w/ FP8_BLOCK_GEMV=1", X0 + 18, 490, { size: 9.5, font: "mono", weight: 600, color: "ok", a: ab });
+
+      g.card(488, 346, 412, 158, "Full PR #4 · C=1 Throughput & Geomean", { a: ab });
+      g.text("+20.7%", 504, 414, { size: 42, weight: 800, stretch: "condensed", color: "ok", a: ab });
+      g.text("C=1 out/GPU (32.37 → 39.08)", 642, 400, { size: 11, font: "mono", weight: 600, color: "ink", a: ab });
+      g.text("full PR #4 w/ FP8_BLOCK_GEMV=1", 642, 418, { size: 9.5, font: "mono", color: "mute", a: ab });
+      g.text("6-pt Geomean: 200.7 → 217.5 out/GPU (+8.4% incr)", 504, 452, { size: 11, font: "mono", weight: 600, color: "ink2", a: ab });
+      g.text("Kill switch: SGLANG_ENABLE_SM90_GEMM_MICRO_OPTS=0", 504, 482, { size: 10, font: "mono", color: "mute", a: ab });
+    }
+  },
+});
+
+// 06 ---------------------------------------------------------------- PR #5: ML4 & DSpark Runtime, SM90 Hook & Deterministic Guards
+F.push({
+  name: "PR #5 · Runtime & Hook",
+  title: "1.912× default (1.847× BF16 KL) · 11/11 det",
+  files: "mistral_large_4_hook.py · ssmax.py · mistral_large_4.py · dspark.py · dspark_mla.py · test_sm90_ml4_deterministic_guards.py",
+  beats: [
+    {
+      dur: 12,
+      h: "Alt-stream overlap, fused SSMax & DSpark FP8 head",
+      p: "PR #5 overlaps independent <code>k_cache</code> and indexer work on an alternate CUDA stream, fuses 72-layer <code>SSMax</code> query scaling with static NoPE zeros, and adds a vocab-parallel <b>FP8 DSpark draft LM head</b> + FA3 draft metadata glue — reaching <b>50.55 out/GPU</b> at <code>C=1</code> (<code>2.24 ms</code> TPOT, <b>1.82×</b>) and <b>521.23 out/GPU</b> at <code>C=64</code> (<b>2.32×</b>)."
+    },
+    {
+      dur: 12,
+      h: "SM90 launch hook, KL option & deterministic guards",
+      p: "<code>mistral_large_4_hook.py</code> auto-enables the standard serving SM90 stack (<b>1.912×</b>, <code>flashmla_sparse_q8</code> default) with <b>zero extra CLI flags</b>. Explicit overrides always win: pass <code>--dsa-prefill-backend flashmla_sparse</code> for strict KL-passing BF16 (<b>1.847×</b>), or <code>--enable-deterministic-inference</code> / <code>--rl-on-policy-target</code> to flip all <b>5 kill switches OFF</b> (<b>11/11</b> tests PASS)."
+    },
+  ],
+  draw(g, s) {
+    // Beat 0: Layer pipeline stream overlap + C=1 / C=64 speed callouts
+    const a0 = 1 - g.on(1, 0, 0.25);
+    if (a0 > 0) {
+      g.label("Mistral-Large-4 & DSpark Runtime Pipeline · Serial Stock vs Overlapped SM90", X0, 74, { a: a0 });
+
+      // Stock single stream
+      g.box(X0, 88, 840, 82, { fill: "panel2", fa: 0.72, stroke: "line", lw: 1.2, r: 8, a: a0 });
+      g.text("Stock · 1 stream", X0 + 14, 110, { size: 11, font: "mono", weight: 700, color: "ink2", a: a0 });
+      const stP = [
+        [152, 86, "new_zeros"],
+        [244, 108, "unfused SSMax"],
+        [358, 124, "k_cache write"],
+        [488, 146, "indexer (serial)"],
+        [640, 178, "DSpark BF16 lm_head"],
+      ];
+      stP.forEach(([x, w, lab], i) => {
+        g.kbar(x, 120, w, 28, lab, { color: "s0", size: 9.5, a: a0 * g.on(0, 0.04 + i * 0.06, 0.2 + i * 0.06) });
+      });
+      g.text("Serial allocations, unfused log-scaling across 72 layers, and BF16 draft logits", 152, 162, { size: 10, font: "mono", color: "mute", a: a0 });
+
+      // Ours dual-stream overlapped
+      const ao = a0 * g.on(0, 0.25, 0.45), ko = g.on(0, 0.34, 0.72);
+      g.box(X0, 186, 840, 118, { fill: "panel2", fa: 0.72, stroke: "ok", lw: 1.3, r: 8, a: ao });
+      g.text("Main stream", X0 + 14, 214, { size: 10.5, font: "mono", weight: 700, color: "ok", a: ao });
+      g.text("Alt stream", X0 + 14, 256, { size: 10.5, font: "mono", weight: 700, color: "mem", a: ao });
+
+      g.kbar(152, 198, 108 * ko, 26, "fused SSMax", { color: "ok", size: 9.5, a: ao });
+      g.kbar(266, 198, 134 * ko, 26, "k_cache + MLA", { color: "ok", size: 9.5, a: ao });
+      g.kbar(406, 198, 152 * ko, 26, "DSpark FP8 lm_head", { color: "ok", size: 9.5, a: ao });
+
+      // Alt stream overlapped directly under k_cache
+      g.kbar(266, 238, 140 * ko, 26, "indexer (overlap)", { color: "mem", size: 9.5, a: ao });
+      g.pill("static NoPE zeros (0 alloc)", 572, 211, { color: "ok", size: 9.5, a: ao * g.on(0, 0.55, 0.75) });
+      g.pill("FA3 draft meta glue", 572, 251, { color: "mem", size: 9.5, a: ao * g.on(0, 0.6, 0.8) });
+
+      // Moving playhead showing simultaneous execution
+      if (ko > 0.85) {
+        const tx = 152 + 406 * g.saw(2.8);
+        g.line(tx, 194, tx, 272, { color: "ink", lw: 1.5, a: ao * 0.75 });
+      }
+      g.text("Alt-stream overlap hides indexer latency · vocab-parallel FP8 draft LM head predicts all 3 DSpark tokens in 1 pass", 152, 290, { size: 9.5, font: "mono", color: "ink2", a: ao });
+
+      // Speed callout cards: C=1 and C=64
+      const ac = a0 * g.on(0, 0.58, 0.84);
+      g.card(X0, 326, 410, 178, "C=1 Single-User Interactivity (Stock → +PR5)", { a: ac, stroke: "ok" });
+      g.text("50.55", X0 + 18, 404, { size: 54, weight: 800, stretch: "condensed", color: "ok", a: ac });
+      g.text("out/GPU", X0 + 160, 400, { size: 13, font: "mono", weight: 600, color: "ink2", a: ac });
+      g.pill("1.82× vs stock", X0 + 394, 376, { align: "right", color: "ok", solid: true, a: ac });
+      g.text("Median TPOT: 4.06 ms → 2.24 ms  (1.81× faster)", X0 + 18, 444, { size: 12, font: "mono", weight: 600, color: "ink", a: ac });
+      g.text("DSpark accept length preserved: 3.74–3.85 tokens/step", X0 + 18, 470, { size: 10.5, font: "mono", color: "mute", a: ac });
+
+      g.card(490, 326, 410, 178, "C=64 Peak Serving Throughput (Stock → +PR5)", { a: ac, stroke: "mem" });
+      g.text("521.23", 508, 404, { size: 54, weight: 800, stretch: "condensed", color: "mem", a: ac });
+      g.text("out/GPU", 654, 400, { size: 13, font: "mono", weight: 600, color: "ink2", a: ac });
+      g.pill("2.32× vs stock", 884, 376, { align: "right", color: "mem", solid: true, a: ac });
+      g.text("Median TTFT: 3.02 s → 1.05 s  (2.87× faster)", 508, 444, { size: 12, font: "mono", weight: 600, color: "ink", a: ac });
+      g.text("6-pt Geomean: 1.912× Q8KV8 · 1.847× BF16 KL-PASS", 508, 470, { size: 10.5, font: "mono", color: "mute", a: ac });
+    }
+
+    // Beat 1: SM90 mistral_large_4_hook.py switchboard & deterministic mode kill-switch demo
+    const a1 = g.on(1, 0.14, 0.36);
+    if (a1 > 0) {
+      g.label("SM90 Launch Hook · mistral_large_4_hook.py", X0, 74, { a: a1 });
+
+      // Top box: standard serving zero-flag launch command + explicit override note
+      g.box(X0, 88, 840, 62, { fill: "panel2", fa: 0.78, stroke: "line", lw: 1.2, r: 8, a: a1 });
+      g.text("sglang.launch_server --model-path Mistral-Large-4-1T-A52B-NVFP4 --tp-size 8 --speculative-algorithm DSPARK", X0 + 16, 114, { size: 11.5, font: "mono", weight: 600, color: "ink", a: a1 });
+      g.text("0 extra flags for default serving (1.912×) · add --dsa-prefill-backend flashmla_sparse for strict KL PASS (1.847×)", X0 + 16, 136, { size: 10, font: "mono", color: "ok", a: a1 });
+
+      // Mode toggle animation: entrance flips Default SM90 -> --enable-deterministic-inference, then gently cycles
+      const cyc = ((S.t % 8.4) + 8.4) % 8.4;
+      const detMode = S.u < 0.98
+        ? g.on(1, 0.48, 0.62)
+        : (cyc < 3.6 ? 1 : cyc < 4.2 ? 1 - ease((cyc - 3.6) / 0.6) : cyc < 7.8 ? 0 : ease((cyc - 7.8) / 0.6));
+      const switches = [
+        ["PR #1", "SGLANG_ENABLE_SM90_XDEC_MOE", "Persistent SM90 NVFP4 W4A16 XDEC MoE"],
+        ["PR #2", "SGLANG_ENABLE_SM90_DSA_FAST_PATH", "Union-4 BF16 verify + P2P AllGatherV indexer"],
+        ["PR #3", "SGLANG_ENABLE_SM90_COMM_NORM_FUSION", "NVLS pull/push AR + AddRMSNorm + FP8 quant"],
+        ["PR #4", "SGLANG_ENABLE_SM90_GEMM_MICRO_OPTS", "Hopper MLA BMM + FP8 GEMV + 1-group top-k"],
+        ["PR #5", "SGLANG_ENABLE_ML4_DSPARK_SM90_OPTS", "Alt-stream overlap + SSMax + DSpark FP8 head"],
+      ];
+
+      // Left panel: Mode indicator
+      g.card(X0, 168, 266, 330, "Active Mode", { a: a1, stroke: detMode > 0.5 ? "lat" : "ok" });
+      g.box(X0 + 14, 212, 238, 82, { fill: detMode < 0.5 ? "ok" : "panel", fa: detMode < 0.5 ? 0.16 : 0.6, stroke: detMode < 0.5 ? "ok" : "line", lw: 1.4, r: 7, a: a1 });
+      g.text("Default SM90 Launch", X0 + 26, 238, { size: 13, weight: 760, color: detMode < 0.5 ? "ok" : "mute", a: a1 });
+      g.text("All 5 SM90 switches ON", X0 + 26, 258, { size: 10.5, font: "mono", color: detMode < 0.5 ? "ink" : "mute", a: a1 });
+      g.text("1.912× Q8KV8 (1.847× BF16 KL)", X0 + 26, 278, { size: 10, font: "mono", color: detMode < 0.5 ? "ok" : "mute", a: a1 });
+
+      g.box(X0 + 14, 310, 238, 100, { fill: detMode > 0.5 ? "lat" : "panel", fa: detMode > 0.5 ? 0.18 : 0.6, stroke: detMode > 0.5 ? "lat" : "line", lw: 1.4, r: 7, a: a1 });
+      g.text("--enable-deterministic-inference", X0 + 24, 336, { size: 10.5, font: "mono", weight: 700, color: detMode > 0.5 ? "lat" : "mute", a: a1 });
+      g.text("or --rl-on-policy-target", X0 + 26, 355, { size: 10.5, font: "mono", color: detMode > 0.5 ? "ink2" : "mute", a: a1 });
+      g.text("Flips all 5 switches OFF", X0 + 26, 378, { size: 10.5, font: "mono", weight: 700, color: detMode > 0.5 ? "ink" : "mute", a: a1 });
+      g.text("Restores batch-invariant stock", X0 + 26, 396, { size: 10, font: "mono", color: "mute", a: a1 });
+
+      // 11/11 unit test pass pill
+      g.check(X0 + 28, 456, 11, { color: "ok", a: a1 });
+      g.text("11/11 unit tests PASS", X0 + 48, 460, { size: 13, font: "mono", weight: 700, color: "ok", a: a1 });
+      g.text("Non-SM90 GPUs: complete no-op", X0 + 16, 482, { size: 10, font: "mono", color: "mute", a: a1 });
+
+      // Right panel: 5 animated toggle switches synchronized directly to detMode
+      g.card(344, 168, 556, 330, "MISTRAL_LARGE_4_SM90_KILL_SWITCHES", { a: a1 });
+      switches.forEach(([pr, env, desc], i) => {
+        const y = 212 + i * 56;
+        // Derive each switch's flip directly from detMode with a subtle staggered ramp
+        // detMode == 0 -> flip == 0 (all 5 ON in emerald); detMode == 1 -> flip == 1 (all 5 OFF in amber)
+        const flip = ease(clamp((detMode - i * 0.08) / 0.68, 0, 1));
+        const isOn = flip < 0.5;
+        g.box(358, y, 528, 46, { fill: "panel", stroke: isOn ? "ok" : "lat", sa: isOn ? 0.55 : 0.55, lw: 1.1, r: 6, a: a1 });
+        // Toggle pill
+        const tx = 370, ty = y + 13;
+        g.box(tx, ty, 38, 20, { fill: isOn ? "ok" : "lat", r: 10, a: a1 });
+        g.dot(tx + g.lerp(28, 10, flip), ty + 10, 7, { fill: "#fff", a: a1 });
+        g.text(isOn ? "ON" : "OFF", tx + 46, y + 27, { size: 10, font: "mono", weight: 700, color: isOn ? "ok" : "lat", a: a1 });
+        g.text(pr, 452, y + 20, { size: 9.5, font: "mono", weight: 700, color: isOn ? "ok" : "lat", a: a1 });
+        g.text(env, 496, y + 20, { size: 10.5, font: "mono", weight: 600, color: isOn ? "ink" : "ink2", a: a1 });
+        g.text(desc, 496, y + 36, { size: 9.5, font: "mono", color: "mute", a: a1 });
+      });
+    }
+  },
+});
+
+// 07 ---------------------------------------------------------------- PR #7 (Experimental L3): HiCacheFastFile Rank-Aware Sidecars
+F.push({
+  name: "PR #7 · HiCache L3",
+  title: "Experimental L3 · 4.32× dedup · 84 CPU tests",
+  files: "hicache_storage.py · fast_file_store.py · lru_file_evictor.py · test_hicache_fast_file_unit.py · Experimental L3 (unbenchmarked on NVMe)",
+  beats: [
+    {
+      dur: 12,
+      h: "10-file rank-aware layout (4.32× byte dedup)",
+      p: "Stock <code>HiCacheFastFile</code> rejected MLA models paired with TP-sharded DSpark draft pools. <b>Experimental L3</b> PR #7 writes <b>1 shared MLA KV</b> (<code>5.06 MiB</code>) + <b>1 shared indexer</b> (<code>363 KiB</code>) from <code>TP0</code> alongside <b>8 rank-sharded DSpark draft files</b> (<code>768 KiB × 8</code>) — <b>4.32×</b> per-page dedup, intended for dedicated NVMe RAID0 / shared POSIX (not pursued on single-node <code>tmpfs</code>; unbenchmarked on NVMe)."
+    },
+    {
+      dur: 11,
+      h: "Rank-0 coordinated 10-file atomic tuple eviction",
+      p: "<code>TP1..TP7</code> run lock-free while <code>TP0</code> accounts full 8-rank footprint and atomically unlinks all <b>10 files of a victim page tuple</b> together on watermark eviction (<code>0.95 → 0.85</code>) — verified in <b>84 CPU tests + 51 subtests PASS</b> (not yet benchmarked on NVMe; frozen <code>PR #1–#5</code> untouched)."
+    },
+  ],
+  draw(g, s) {
+    // Beat 0: 8-rank shared filesystem layout + 4.32x dedup byte comparison
+    const a0 = 1 - g.on(1, 0, 0.25);
+    if (a0 > 0) {
+      g.label("PR #7 (Experimental L3 · Dedicated NVMe RAID0 / Shared POSIX · Unbenchmarked on NVMe)", X0, 74, { a: a0 });
+
+      // Top row: 8 TP ranks aligned directly over the 8 draft_r0..r7 boxes
+      for (let r = 0; r < 8; r++) {
+        const rx = 86 + r * 100;
+        const is0 = r === 0;
+        g.box(rx, 90, 92, 52, { fill: is0 ? "ok" : "panel2", fa: is0 ? 0.16 : 0.78, stroke: is0 ? "ok" : "line", lw: is0 ? 1.6 : 1.1, r: 7, a: a0 });
+        g.text("TP" + r, rx + 46, 112, { size: 12.5, font: "mono", weight: 700, color: is0 ? "ok" : "ink", align: "center", a: a0 });
+        g.text(is0 ? "storage owner" : "draft shard", rx + 46, 131, { size: 8.5, font: "mono", color: is0 ? "ok" : "mute", align: "center", a: a0 });
+      }
+
+      // Middle: Shared filesystem directory box holding 10-file tuple (clean zero-crossing orthogonal routing)
+      g.box(X0, 178, 840, 188, { fill: "panel2", fa: 0.65, stroke: "edge", lw: 1.3, r: 10, a: a0 });
+
+      // Top row inside L3 box: 8 rank-sharded DSpark draft files written straight down by TP0..TP7
+      const kD = g.on(0, 0.24, 0.62);
+      for (let r = 0; r < 8; r++) {
+        const fx = 86 + r * 100;
+        const cx = fx + 46;
+        g.arrow(cx, 144, cx, 194, { color: "cmp", lw: 1.3, head: 5, a: a0 * kD * 0.75 });
+        g.flow([[cx, 144], [cx, 194]], { n: 2, speed: 0.55, color: "cmp", size: 2.2, phase: r * 0.12, a: a0 * kD });
+        g.box(fx, 196, 92, 44, { fill: "cmp", fa: 0.88, r: 5, a: a0 * kD });
+        g.text("draft_r" + r, cx, 215, { size: 10, font: "mono", weight: 700, color: "#fff", align: "center", a: a0 * kD });
+        g.text("768 KiB", cx, 231, { size: 9, font: "mono", color: "#fff", align: "center", a: a0 * kD * 0.9 });
+      }
+
+      // Bottom row inside L3 box: 1 shared MLA KV + 1 shared Indexer routed cleanly from TP0 along left gutter (x=70) and middle corridor (y=264)
+      const kW = g.on(0, 0.18, 0.55);
+      const busPts = [[86, 116], [70, 116], [70, 264], [430, 264]];
+      g.poly(busPts, { color: "ok", lw: 1.8, a: a0 * kW });
+      g.flow(busPts, { n: 5, speed: 0.36, color: "ok", size: 2.4, a: a0 * kW });
+      g.arrow(208, 264, 208, 284, { color: "ok", lw: 1.6, head: 5, a: a0 * kW });
+      g.arrow(430, 264, 430, 284, { color: "ok", lw: 1.6, head: 5, a: a0 * kW });
+      g.text("TP0-only shared writes", 86, 257, { size: 9, font: "mono", weight: 700, color: "ok", a: a0 * kW });
+
+      g.box(86, 286, 244, 50, { fill: "mem", fa: 0.9, r: 6, a: a0 * kW });
+      g.text("1× Shared MLA KV", 100, 307, { size: 12, font: "mono", weight: 700, color: "#fff", a: a0 * kW });
+      g.text("5.06 MiB · written by TP0 only", 100, 325, { size: 9.5, font: "mono", color: "#fff", a: a0 * kW * 0.9 });
+
+      g.box(344, 286, 172, 50, { fill: "net", fa: 0.9, r: 6, a: a0 * kW });
+      g.text("1× Shared Indexer", 356, 307, { size: 11.5, font: "mono", weight: 700, color: "#fff", a: a0 * kW });
+      g.text("363 KiB · TP0 only", 356, 325, { size: 9.5, font: "mono", color: "#fff", a: a0 * kW * 0.9 });
+
+      g.pill("768 KiB × 8 = 6.00 MiB (52.6% of tuple)", 878, 311, { align: "right", color: "cmp", a: a0 * kD });
+      g.label("Shared L3 Storage (NVMe / POSIX FS) · 10 Files per Page Tuple (11.42 MiB total)", 86, 356, { color: "ink2", a: a0 });
+
+      // Bottom: Per-page byte dedup comparison bar
+      const ad = a0 * g.on(0, 0.62, 0.9), kd = g.on(0, 0.65, 0.95);
+      g.card(X0, 382, 840, 124, "Per-Page L3 Storage Footprint · 8× Replicated vs Rank-Aware Sidecars", { a: ad });
+      g.text("Naive 8× copy", X0 + 16, 434, { size: 11, font: "mono", color: "ink2", a: ad });
+      g.kbar(188, 418, 560 * kd, 22, "49.34 MiB / page (8× MLA KV + 8× Indexer + 8× Draft)", { color: "s0", size: 10, a: ad });
+      g.text("PR #7 Tuple", X0 + 16, 470, { size: 11, font: "mono", weight: 700, color: "ok", a: ad });
+      g.kbar(188, 454, (560 / 4.32) * kd, 22, "11.42 MiB", { color: "ok", size: 10, a: ad });
+      g.text("4.32× per-page dedup · direct_io=True L3 for MLA + DSpark (and Mamba in unit tests)", 188 + (560 / 4.32) + 12, 469, { size: 9.5, font: "mono", weight: 700, color: "ok", a: ad });
+      g.text("Single-node RAM uses pinned L2 (140 GB/rank of 1.54 TiB); PR #7 not pursued on tmpfs, unbenchmarked on NVMe RAID0", X0 + 16, 496, { size: 9.5, font: "mono", color: "mute", a: ad });
+    }
+
+    // Beat 1: Rank-0 Single-Owner Coordinated 10-File Atomic Tuple Eviction
+    const a1 = g.on(1, 0.14, 0.36);
+    if (a1 > 0) {
+      g.label("Rank-0 Single-Owner Coordinated Atomic Tuple Eviction (Zero IPC)", X0, 74, { a: a1 });
+
+      // Left: Eviction ownership architecture
+      g.card(X0, 90, 412, 266, "Zero-IPC Ownership Split", { a: a1, stroke: "ok" });
+      g.box(X0 + 16, 134, 380, 96, { fill: "ok", fa: 0.14, stroke: "ok", lw: 1.4, r: 7, a: a1 });
+      g.text("TP0 (is_storage_owner = True)", X0 + 28, 158, { size: 12.5, font: "mono", weight: 700, color: "ok", a: a1 });
+      g.wrap("Tracks full cluster footprint (value_bytes × 8 for draft shards), refreshes MRU on touch(), and atomically unlinks all 10 files of a victim page.", X0 + 28, 180, 354, 16, { size: 11.5, color: "ink", a: a1 });
+
+      g.box(X0 + 16, 244, 380, 96, { fill: "panel", stroke: "line", lw: 1.2, r: 7, a: a1 });
+      g.text("TP1..TP7 (evictor.enabled = False)", X0 + 28, 268, { size: 12.5, font: "mono", weight: 700, color: "mem", a: a1 });
+      g.wrap("Lock-free reserve() → True for rank-local .draft files without per-rank statvfs probes — verified in 8-rank CPU unit tests.", X0 + 28, 290, 354, 16, { size: 11.5, color: "ink2", a: a1 });
+
+      // Right: Animated LRU Queue + Watermark Eviction (0.95 -> 0.85)
+      g.card(488, 90, 412, 266, "Atomic 10-File Victim Unlink", { a: a1 });
+      // Watermark gauge (high 0.95 labeled cleanly above right; low 0.85 labeled cleanly below left)
+      const fillCycle = g.wave(4.2);
+      const usage = g.lerp(0.85, 0.97, fillCycle);
+      const evicting = usage > 0.93;
+      const gx0 = 568, gw = 314, xLow = gx0 + gw * 0.85, xHigh = gx0 + gw * 0.95;
+      g.text("high 0.95", 886, 127, { size: 8.5, font: "mono", weight: 700, color: "lat", align: "right", a: a1 });
+      g.text("L3 usage", 504, 147, { size: 10, font: "mono", color: "mute", a: a1 });
+      g.box(gx0, 136, gw, 16, { fill: "panel", stroke: "edge", lw: 1.1, r: 4, a: a1 });
+      g.box(gx0, 136, gw * usage, 16, { fill: evicting ? "lat" : "ok", fa: 0.88, r: 4, a: a1 });
+      g.line(xLow, 134, xLow, 162, { color: "ok", lw: 1.4, dash: [3, 2], a: a1 });
+      g.line(xHigh, 130, xHigh, 155, { color: "lat", lw: 1.4, dash: [3, 2], a: a1 });
+      g.text("low 0.85", xLow - 5, 166, { size: 8.5, font: "mono", weight: 700, color: "ok", align: "right", a: a1 });
+
+      // 4 LRU page tuples; oldest victim fades/slides out together (all 10 files!)
+      const evAnim = g.on(1, 0.45, 0.78);
+      ["Page #101 (LRU victim)", "Page #204", "Page #318", "Page #492 (MRU)"].forEach((nm, row) => {
+        const y = 186 + row * 40;
+        const drop = row === 0 ? evAnim : 0;
+        const ra = a1 * (1 - 0.78 * drop);
+        const dx = drop * 24;
+        g.text(nm, 504 + dx, y + 12, { size: 9.5, font: "mono", weight: row === 0 ? 700 : 500, color: row === 0 ? "lat" : "ink2", a: ra });
+        // 10 tiny file boxes (1 KV + 1 idx + 8 draft)
+        g.box(656 + dx, y, 28, 18, { fill: "mem", r: 3, a: ra });
+        g.box(687 + dx, y, 16, 18, { fill: "net", r: 3, a: ra });
+        for (let r = 0; r < 8; r++) g.box(707 + dx + r * 20, y, 16, 18, { fill: "cmp", r: 2, a: ra });
+        if (row === 0 && drop > 0.25) {
+          g.text("all 10 unlinked atomically", 772, y + 29, { size: 9.5, font: "mono", weight: 700, color: "ok", align: "center", a: a1 * drop });
+        }
+      });
+
+      // Bottom verification bar
+      const av = a1 * g.on(1, 0.55, 0.82);
+      g.box(X0, 382, 840, 120, { fill: "panel2", fa: 0.78, stroke: "ok", lw: 1.3, r: 9, a: av });
+      g.check(X0 + 30, 420, 13, { color: "ok", a: av });
+      g.text("84 CPU Unit Tests + 51 Subtests PASS (0 failures)", X0 + 54, 426, { size: 18, weight: 780, color: "ok", a: av });
+      g.text("8-rank should_backup · page_first (direct_io) & layer_first · batch_exists_v2 · touch() MRU · min_free_space · clear()", X0 + 18, 458, { size: 9.5, font: "mono", color: "ink2", a: av });
+      g.text("Experimental L3 PR #7 (not pursued on tmpfs; unbenchmarked on NVMe RAID0) · Frozen PR #1–#5 remain untouched", X0 + 18, 482, { size: 10, font: "mono", color: "mute", a: av });
+    }
+  },
+});
+
+// 08 ---------------------------------------------------------------- End-to-End Results, AgentX-256k & Numerics Verification
+F.push({
+  name: "Results & Numerics",
+  title: "1.912× / 1.847× KL · 2.163× AgentX",
+  files: "PR #1–#5 stack (81 files, +18,970/-246) · Experimental L3 PR #7 (unbenchmarked on NVMe) · BF16 attn for strict KL PASS",
+  beats: [
+    {
+      dur: 12,
+      h: "6-step cumulative PR waterfall (1.912× / 1.847×)",
+      p: "Every PR moves the needle on <code>sglang.benchmark.serving</code> (<code>ISL=1024, OSL=512</code>, 6-point geomean <code>C=1..64</code>): <b>128.11 → 161.03 → 195.61 → 200.70 → 217.52 → 244.94 out/GPU</b> (<b>1.912×</b> FP8 prefill default; <b>236.59 out/GPU</b> / <b>1.847×</b> with BF16 prefill for strict KL PASS). Intermediate <code>+PR2..+PR4</code> rows ran with each PR's feature flags enabled before <code>PR #5</code>'s hook."
+    },
+    {
+      dur: 12,
+      h: "Paired AgentX-256k coding traces (1.755× C=1..32 · 2.163× all 6)",
+      p: "On real 256k coding traces (<code>agentx-harness</code>, <code>--benchmark-duration 300</code> vs 900s min / 1,800s default, <code>n=1</code> noisy; Host HiCache <code>140 GB/rank write_back</code>, <code>0</code> errors), default <code>+PR5</code> (<code>flashmla_sparse_q8</code>) hits <b>1.755× out/GPU · 1.788× p50</b> in the recommended single-node range (<b><code>C=1..32</code></b>; peak <code>41.56 out/GPU</code>, <code>88.3%</code> hit) and <b>2.163× / 1.872×</b> across all 6 rungs. At <code>C=48/64</code>, requests queue for GPU KV capacity and fill the L2 pool; <code>C=8*</code> sampled 9 long Stock reqs."
+    },
+    {
+      dur: 12,
+      h: "Full numerics, exactness & deterministic verification",
+      p: "Passing <code>--dsa-prefill-backend flashmla_sparse</code> (<b>1.847×</b>) <b>PASSES both Text &amp; MM <code>llm-parity-kl --require-decode-tf</code> gates</b> (<code>0</code> failures), whereas <code>PR #5</code>'s default <code>flashmla_sparse_q8</code> (<b>1.912×</b>) fails <b>5 strict KL checks</b> vs BF16 Stock. On default <code>+PR5</code>, full <code>gsm8k</code> (<code>n=1319</code>) scores <b>96.06% vs 96.59%</b> (<code>z=-0.72</code>, <b>1.98× eval tok/s (1.76× wall)</b>), <code>T=1.0</code> DSpark exactness <b>PASSES</b>, and all <b>11/11</b> deterministic guards pass."
+    },
+  ],
+  draw(g, s) {
+    // Beat 0: 6-step cumulative PR waterfall
+    const a0 = 1 - g.on(1, 0, 0.25);
+    if (a0 > 0) {
+      g.label("Benchmark Suite 1 · 6-Step Cumulative PR Waterfall (sglang.benchmark.serving, C=1..64 Geomean)", X0, 72, { a: a0 });
+      const steps = [
+        { lab: "Stock", sub: "a9e45487", v: 128.11, inc: "base", cum: "1.000×", color: "s0" },
+        { lab: "+PR #1", sub: "XDEC MoE", v: 161.03, inc: "+25.7%", cum: "1.257×", color: "cmp" },
+        { lab: "+PR #2", sub: "DSA + P2P*", v: 195.61, inc: "+21.5%", cum: "1.527×", color: "mem" },
+        { lab: "+PR #3", sub: "NVLS Fusion*", v: 200.70, inc: "+2.6%", cum: "1.567×", color: "net" },
+        { lab: "+PR #4", sub: "Small-M/TopK*", v: 217.52, inc: "+8.4%", cum: "1.698×", color: "lat" },
+        { lab: "+PR #5", sub: "FP8 Q8KV8", v: 244.94, inc: "+12.6%", cum: "1.912×", color: "ok" },
+      ];
+      const OX = 104, OY = 408, PW = 784, PH = 276, maxV = 275;
+      g.line(OX, OY, OX + PW, OY, { color: "edge", lw: 1.3, a: a0 });
+      g.line(OX, OY, OX, OY - PH - 8, { color: "edge", lw: 1.3, a: a0 });
+      for (const v of [50, 100, 150, 200, 250]) {
+        const yy = OY - (v / maxV) * PH;
+        g.line(OX, yy, OX + PW, yy, { color: "line", lw: 1, a: a0 });
+        g.text(String(v), OX - 10, yy + 3, { size: 9.5, font: "mono", color: "mute", align: "right", a: a0 });
+      }
+      g.text("out tok/s/GPU", OX - 10, OY - PH - 16, { size: 9.5, font: "mono", color: "mute", align: "right", a: a0 });
+
+      steps.forEach((st, i) => {
+        const bx = OX + 22 + i * 126, bw = 88;
+        const k = g.on(0, 0.06 + i * 0.1, 0.28 + i * 0.1);
+        const h = (st.v / maxV) * PH * k;
+        g.box(bx, OY - h, bw, h, { fill: st.color, fa: 0.9, r: 5, a: a0 });
+        const cumDy = i === 5 ? 36 : 17;
+        if (h > cumDy + 8) g.text(st.cum, bx + bw / 2, OY - h + cumDy, { size: 10.5, font: "mono", weight: 700, color: "#fff", align: "center", a: a0 * k });
+        g.text(st.v.toFixed(1), bx + bw / 2, OY - h - 29, { size: 13.5, font: "mono", weight: 700, color: i === 5 ? "ok" : "ink", align: "center", a: a0 * k });
+        g.pill(st.inc, bx + bw / 2, OY - h - 13, { align: "center", color: st.color, size: 9, a: a0 * k });
+        g.text(st.lab, bx + bw / 2, OY + 18, { size: 11.5, font: "mono", weight: 700, color: "ink", align: "center", a: a0 });
+        g.text(st.sub, bx + bw / 2, OY + 33, { size: 9, font: "mono", color: "mute", align: "center", a: a0 });
+        if (i > 0) {
+          const prevY = OY - (steps[i - 1].v / maxV) * PH;
+          g.line(bx - 38, prevY, bx, prevY, { color: "edge", lw: 1, dash: [3, 3], a: a0 * k * 0.7 });
+        }
+      });
+
+      // BF16 attn dashed reference marker on +PR5 + clean upper-left legend
+      const ab = a0 * g.on(0, 0.72, 0.92);
+      const yBf16 = OY - (236.59 / maxV) * PH;
+      g.line(OX + 22 + 5 * 126 - 10, yBf16, OX + 22 + 5 * 126 + 98, yBf16, { color: "ink", lw: 1.8, dash: [4, 3], a: ab });
+      g.box(OX + 14, OY - PH - 18, 344, 32, { fill: "panel2", fa: 0.9, stroke: "edge", lw: 1.1, r: 6, a: ab });
+      g.line(OX + 24, OY - PH - 2, OX + 46, OY - PH - 2, { color: "ink", lw: 1.8, dash: [4, 3], a: ab });
+      g.text("BF16 KL-PASS (+PR5): 236.59 (1.847×, +8.8%)", OX + 54, OY - PH + 2, { size: 10, font: "mono", weight: 700, color: "ink", a: ab });
+
+      g.text("Pills = incremental vs prior PR · inside bar = cumulative vs Stock · *+PR2..+PR4 ran with feature flags before PR #5 hook", X0, 488, { size: 9.5, font: "mono", color: "mute", a: a0 });
+    }
+
+    // Beat 1: Paired AgentX-256k Coding Traces across C=1..64 (Throughput + Interactivity paired bars)
+    const a1 = g.span(1, 2);
+    if (a1 > 0) {
+      g.label("Benchmark Suite 2 · Paired AgentX-256k (HiCache 140 GB/rank, 300s/rung, 0 errors)", X0, 70, { a: a1 });
+      g.box(726, 60, 10, 10, { fill: "s0", r: 2, a: a1 });
+      g.text("Stock", 740, 69, { size: 9.5, font: "mono", color: "ink2", a: a1 });
+      g.box(792, 60, 10, 10, { fill: "ok", r: 2, a: a1 });
+      g.text("+PR5 (Q8KV8)", 806, 69, { size: 9.5, font: "mono", weight: 700, color: "ok", a: a1 });
+
+      // Compact geomean headline strip (C=1..32 recommended + all 6 rungs)
+      g.box(X0, 82, 840, 28, { fill: "panel2", fa: 0.78, stroke: "line", lw: 1, r: 6, a: a1 });
+      g.text("Rec. C=1–32 geomean:  17.19 → 30.16 out/GPU (1.755×)  ·  120.9 → 216.2 p50 (1.788×)", X0 + 12, 100, { size: 10, font: "mono", weight: 700, color: "ok", a: a1 });
+      g.text("all 6 rungs: 2.163× / 1.872×", X1 - 12, 100, { size: 9.5, font: "mono", color: "mute", align: "right", a: a1 });
+
+      const data = [
+        ["C=1",  16.20, 21.46, "1.32×", 119.4, 225.0, "1.88×"],
+        ["C=8*", 20.55, 28.26, "1.38×", 133.3, 226.2, "1.70×"],
+        ["C=16", 14.71, 32.82, "2.23×", 130.2, 243.6, "1.87×"],
+        ["C=32", 17.81, 41.56, "2.33×", 102.9, 176.0, "1.71×"],
+        ["C=48",  8.20, 26.90, "3.28×",  51.5, 146.48, "2.85×"],
+        ["C=64",  5.86, 19.33, "3.30×", 102.1, 151.1, "1.48×"],
+      ];
+
+      const drawPairedPanel = (ox, pw, title, unit, maxV, ticks, idxS, idxO, idxM, fmt) => {
+        const oy = 398, ph = 240, step = pw / 6, bw = 18, gap = 4;
+        g.text(title, ox, 134, { size: 11.5, font: "mono", weight: 700, color: "ink", a: a1 });
+        g.text(unit, ox + pw, 134, { size: 9.5, font: "mono", color: "mute", align: "right", a: a1 });
+
+        // Shaded zone for C=48 / C=64 beyond single-node limit
+        const zx = ox + 4 * step, zw = 2 * step;
+        g.box(zx, oy - ph - 8, zw, ph + 8, { fill: "edge", fa: 0.14, r: 4, a: a1 });
+        g.text("Beyond 1-node limit", zx + zw / 2, oy - ph + 6, { size: 8.5, font: "mono", weight: 600, color: "mute", align: "center", a: a1 });
+
+        for (const v of ticks) {
+          const yy = oy - (v / maxV) * ph;
+          g.line(ox, yy, ox + pw, yy, { color: "line", lw: 1, a: a1 });
+          g.text(String(v), ox - 8, yy + 3, { size: 9, font: "mono", color: "mute", align: "right", a: a1 });
+        }
+        g.line(ox, oy, ox + pw, oy, { color: "edge", lw: 1.2, a: a1 });
+        g.line(ox, oy, ox, oy - ph - 8, { color: "edge", lw: 1.2, a: a1 });
+
+        data.forEach((row, i) => {
+          const k = g.on(1, 0.08 + i * 0.08, 0.34 + i * 0.08);
+          const dim = i >= 4;
+          const barA = a1 * (dim ? 0.40 : 1.0);
+          const lblA = a1 * k * (dim ? 0.85 : 1.0);
+          const cx = ox + (i + 0.5) * step;
+          const bxS = cx - bw - gap / 2, bxO = cx + gap / 2;
+          const st = row[idxS], ou = row[idxO], mult = row[idxM];
+          const hs = (st / maxV) * ph * k, ho = (ou / maxV) * ph * k;
+          g.box(bxS, oy - hs, bw, hs, { fill: "s0", r: 2.5, a: barA });
+          g.box(bxO, oy - ho, bw, ho, { fill: "ok", r: 2.5, a: barA });
+          g.text(fmt(st), bxS + bw / 2, oy - hs - 5, { size: 8.5, font: "mono", weight: 600, color: "s0", align: "center", a: lblA });
+          g.text(fmt(ou), bxO + bw / 2, oy - ho - 5, { size: 8.5, font: "mono", weight: 700, color: "ok", align: "center", a: lblA });
+          g.text(row[0], cx, oy + 16, { size: 10, font: "mono", weight: 700, color: dim ? "mute" : "ink", align: "center", a: a1 });
+          g.text(mult, cx, oy + 32, { size: 9.5, font: "mono", weight: 700, color: dim ? "mute" : "ok", align: "center", a: a1 * k });
+        });
+      };
+
+      drawPairedPanel(92, 366, "Throughput", "out tok/s/GPU", 48, [0, 10, 20, 30, 40], 1, 2, 3, v => v.toFixed(1));
+      drawPairedPanel(534, 366, "Interactivity", "p50 tok/s/user", 275, [0, 50, 100, 150, 200, 250], 4, 5, 6, v => String(Math.round(v)));
+
+      g.text("⚠ 300s/rung (agentx min 900s, def 1,800s), n=1 noisy: non-monotonic across C (e.g. C=16 > C=1); treat <~10% deltas as noise", X0, 466, { size: 9, font: "mono", color: "mute", a: a1 });
+      g.text("*Stock C=8 completed 9 long reqs · C=48–64 queue for GPU KV (437k HBM) & fill 140 GB/rank L2 · +PR5 used default Q8KV8", X0, 484, { size: 9, font: "mono", color: "mute", a: a1 });
+    }
+
+    // Beat 2: Animated 4-Gate Verification Scorecard + Closing Speed Stream
+    const a2 = g.on(2, 0.14, 0.34);
+    if (a2 > 0) {
+      g.label("Verification Suite · Accuracy, KL Parity, Rejection-Sampling Exactness & Determinism", X0, 72, { a: a2 });
+
+      const gates = [
+        {
+          title: "llm-parity-kl (BF16 vs Default Q8)",
+          badge: "BF16 PASS · Q8 5 FAIL",
+          big: "0 fail (BF16)",
+          l1: "BF16 (--dsa-prefill-backend flashmla_sparse): Text & MM PASS",
+          l2: "Default flashmla_sparse_q8 (1.912×): 5 strict KL fails vs BF16",
+        },
+        {
+          title: "sgl-eval gsm8k (n=1,319)",
+          badge: "1.98× TOK/S · 1.76× WALL",
+          big: "96.06%",
+          l1: "Default +PR5 vs 96.59% Stock (z = -0.72 · 0.00% errors)",
+          l2: "Wall 159.3s → 90.3s (1.76×) · 3,032 vs 1,534 tok/s (1.98×)",
+        },
+        {
+          title: "T=1.0 DSpark Exactness (Default +PR5)",
+          badge: "EXACTNESS PASS",
+          big: "tvd_t0 = 0.0",
+          l1: "n=128 exactness check · passed_vs_ref = true",
+          l2: "mean_tvd_decode_t1 = 0.0468 · min_binom_p = 0.0809",
+        },
+        {
+          title: "Deterministic Guards & PR #2 Kernel Tests",
+          badge: "100% PASS",
+          big: "11/11 det",
+          l1: "All 5 switches flip OFF under --enable-deterministic-inference",
+          l2: "PR #2 union-4 verify: 22/22 FP32 refs · 4/4 CUDA-graph tests",
+        },
+      ];
+
+      gates.forEach((gt, i) => {
+        const colI = i % 2, rowI = i >> 1;
+        const x = X0 + colI * 430, y = 90 + rowI * 164;
+        const ga = a2 * g.on(2, 0.16 + i * 0.1, 0.36 + i * 0.1);
+        g.box(x, y, 410, 148, { fill: "panel2", fa: 0.78, stroke: "ok", sa: 0.65, lw: 1.3, r: 9, a: ga });
+        g.check(x + 24, y + 26, 10, { color: "ok", a: ga });
+        g.text(gt.title, x + 42, y + 31, { size: 12.5, weight: 760, color: "ink", a: ga });
+        g.pill(gt.badge, x + 394, y + 26, { align: "right", color: i === 0 ? "lat" : "ok", solid: true, size: 8.5, a: ga });
+        g.text(gt.big, x + 16, y + 76, { size: 32, weight: 800, stretch: "condensed", color: "ok", a: ga });
+        g.text(gt.l1, x + 16, y + 106, { size: 9.5, font: "mono", color: "ink", a: ga });
+        g.text(gt.l2, x + 16, y + 126, { size: 9.5, font: "mono", color: i === 0 ? "lat" : "ink2", a: ga });
+      });
+
+      // Closing animated token race bar
+      const ar = a2 * g.on(2, 0.68, 0.9);
+      const ry = 460;
+      g.label("Stock a9e4548768", X0, ry - 14, { a: ar });
+      g.label("Ours · PR #1–#5", X1, ry - 14, { align: "right", color: "ok", a: ar });
+      g.line(X0, ry, 342, ry, { color: "line", lw: 1.4, a: ar });
+      g.line(618, ry, X1, ry, { color: "line", lw: 1.4, a: ar });
+      g.flow([[X0, ry], [342, ry]], { n: 5, speed: 0.16, color: "s0", size: 3.2, a: ar });
+      g.flow([[618, ry], [X1, ry]], { n: 10, speed: 0.24, color: "ok", size: 3.2, a: ar });
+      g.text("1.00×", 464, ry + 13, { size: 34, weight: 800, stretch: "condensed", color: "ink2", align: "right", a: ar });
+      g.text("→", 480, ry + 10, { size: 22, weight: 700, color: "mute", align: "center", a: ar });
+      g.text("1.912×", 496, ry + 14, { size: 44, weight: 800, stretch: "condensed", color: "ok", a: ar });
+      g.text("1.912× default serving (1.847× BF16 KL-PASS) · 2.163× AgentX-256k · 8× NVIDIA H200 SXM (SM90, TP8)", 480, 510, { size: 10, font: "mono", color: "mute", align: "center", a: ar });
+    }
+  },
+});
+
+// ---------------------------------------------------------------- player & controls
+const $ = id => document.getElementById(id);
+const cv = $("cv"), c2d = cv.getContext("2d");
+const flat = []; let total = 0;
+F.forEach((c, ci) => {
+  c.t0 = total;
+  c.beats.forEach((b, bi) => { flat.push({ ci, bi, t0: total, dur: b.dur }); total += b.dur; });
+  c.dur = total - c.t0;
+});
+const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const slug = str => str.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+const anchors = flat.map((f, i) => i ? slug(F[f.ci].name) + "-" + (f.bi + 1) : "");
+const beatOfHash = () => {
+  const h = slug(decodeURIComponent(location.hash.slice(1)));
+  if (!h) return 0;
+  const i = anchors.indexOf(h);
+  return i >= 0 ? i : anchors.indexOf(h + "-1");
+};
+const writeHash = () => {
+  const a = anchors[cur], url = location.pathname + location.search + (a ? "#" + a : "");
+  try { history.replaceState(null, "", url); } catch (e) { /* sandboxed frame */ }
+};
+
+let cur = 0, slideT = 0, amb = 1.7, last = performance.now(), slideStr = "", syncedCur = -1, uOverride = null;
+
+const readColors = () => {
+  const cs = getComputedStyle(document.documentElement);
+  for (const k of ["bg", "panel", "panel2", "ink", "ink2", "mute", "line", "edge", "mem", "cmp", "lat", "net", "ok", "s0", "s1", "s2", "s3", "s4", "s5", "s6"]) {
+    C[k] = cs.getPropertyValue("--" + k).trim();
+  }
+};
+const isDark = () => {
+  const dt = document.documentElement.dataset.theme;
+  if (dt === "dark") return true;
+  if (dt === "light") return false;
+  return matchMedia("(prefers-color-scheme: dark)").matches;
+};
+const THEME_ICO = {
+  sun: '<svg class="stroke-ico" viewBox="0 0 16 16"><circle cx="8" cy="8" r="3.2"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/></svg>',
+  moon: '<svg class="stroke-ico" viewBox="0 0 16 16"><path d="M13.2 9.8A5.6 5.6 0 0 1 6.2 2.8a5.6 5.6 0 1 0 7 7z"/></svg>',
+};
+const syncThemeBtn = () => {
+  const d = isDark();
+  $("theme").innerHTML = d ? THEME_ICO.sun : THEME_ICO.moon;
+  $("theme").setAttribute("aria-label", d ? "Switch to light mode" : "Switch to dark mode");
+  $("theme").title = (d ? "Switch to light mode" : "Switch to dark mode") + " (T)";
+};
+const toggleTheme = () => {
+  document.documentElement.dataset.theme = isDark() ? "light" : "dark";
+  readColors();
+  syncThemeBtn();
+  render();
+};
+
+const paint = (c, pxW, ci, bi, u, t, fade) => {
+  ctx = c; c.setTransform(pxW / W, 0, 0, pxW / W, 0, 0); c.clearRect(0, 0, W, H);
+  S.b = bi; S.u = u; S.t = t; F[ci].draw(g, S);
+  if (fade > 0) { c.globalAlpha = fade; c.fillStyle = C.panel; c.fillRect(0, 0, W, H); c.globalAlpha = 1; }
+};
+const fit = () => {
+  const w = cv.clientWidth; if (!w) return;
+  const d = Math.min(window.devicePixelRatio || 1, 2.5), pw = Math.round(w * d);
+  if (cv.width !== pw) { cv.width = pw; cv.height = Math.round(pw * H / W); }
+  pick.style.left = cv.offsetLeft + "px"; pick.style.top = cv.offsetTop + "px";
+  pick.style.width = cv.offsetWidth + "px"; pick.style.height = cv.offsetHeight + "px";
+  pickIn.style.transform = `scale(${cv.offsetWidth / W})`;
+};
+
+// Build track segments and chapter buttons
+const track = $("track"), chapters = $("chapters"), segs = [], chBtns = [];
+F.forEach((c, ci) => {
+  const grp = document.createElement("div"); grp.className = "grp"; grp.style.setProperty("--d", c.beats.length);
+  c.beats.forEach((b, bi) => {
+    const s = document.createElement("button"); s.type = "button"; s.className = "seg"; s.style.setProperty("--d", 1);
+    s.setAttribute("aria-label", `Chapter ${ci + 1}, ${c.name}: ${b.h}`); s.title = `${c.name} · ${b.h}`;
+    s.innerHTML = "<span><i></i></span>"; const idx = segs.length;
+    s.addEventListener("click", () => go(idx)); grp.appendChild(s); segs.push(s.querySelector("i"));
+  });
+  track.appendChild(grp);
+  const li = document.createElement("li"), b = document.createElement("button"); b.type = "button";
+  b.innerHTML = `<span class="n">${String(ci + 1).padStart(2, "0")}</span><span class="t"></span>`;
+  const t = b.querySelector(".t"); t.textContent = c.name; const sm = document.createElement("small"); sm.textContent = c.title; t.appendChild(sm);
+  b.addEventListener("click", () => go(flat.findIndex(f => f.ci === ci)));
+  li.appendChild(b); chapters.appendChild(li); chBtns.push(b);
+});
+
+const pick = $("picktext"), pickIn = $("pickinner");
+let pickKey = "";
+const buildText = items => {
+  const frag = document.createDocumentFragment(), seen = new Set();
+  for (const [str, x, y, o] of items) {
+    const key = str + "|" + Math.round(x) + "|" + Math.round(y);
+    if (!str.trim() || seen.has(key)) continue;
+    seen.add(key);
+    const size = o.size ?? 13, f = o.font || "disp", al = o.align || "left";
+    const sp = document.createElement("span");
+    sp.textContent = str + "\n";
+    sp.style.cssText = `left:${x}px;top:${y - size * (o.base === "middle" ? 0.5 : 0.78)}px;` +
+      `font:${o.weight ?? 500} ${size}px ${FONT[f]};font-stretch:${o.stretch || (f === "disp" ? "semi-condensed" : "normal")};` +
+      `transform:translateX(${al === "center" ? "-50%" : al === "right" ? "-100%" : "0"})`;
+    frag.appendChild(sp);
+  }
+  pickIn.replaceChildren(frag);
+};
+const clearText = () => { if (pickKey) { pickKey = ""; pickIn.replaceChildren(); pick.classList.remove("on"); } };
+
+const enterDurOf = () => 1.35;
+let frozen = false;
+const MOTION_ICO = {
+  freeze: '<svg viewBox="0 0 14 14"><path d="M3 2h2.8v10H3zM8.2 2H11v10H8.2z"/></svg>',
+  resume: '<svg viewBox="0 0 14 14"><path d="M3.5 2v10l8.5-5z"/></svg>',
+};
+const syncMotionBtn = () => {
+  const b = $("motion");
+  b.innerHTML = frozen ? MOTION_ICO.resume : MOTION_ICO.freeze;
+  b.setAttribute("aria-label", frozen ? "Resume slide motion" : "Freeze slide motion");
+  b.setAttribute("aria-pressed", String(frozen));
+  b.title = (frozen ? "Resume slide motion" : "Freeze slide motion on complete slide") + " (P)";
+};
+const isSettled = () => reduce || uOverride === 1 || slideT >= enterDurOf() - 0.03;
+const finishSlide = () => {
+  slideT = enterDurOf();
+  uOverride = null;
+  render();
+};
+const toggleMotion = () => {
+  frozen = !frozen;
+  if (frozen && !isSettled()) slideT = enterDurOf();
+  syncMotionBtn();
+  render();
+};
+const go = (idx, instant = false) => {
+  cur = clamp(idx, 0, flat.length - 1);
+  slideT = (instant || frozen || reduce) ? enterDurOf() : 0;
+  uOverride = null;
+  clearText();
+  render();
+};
+const step = d => {
+  if (d > 0) {
+    if (!isSettled()) { finishSlide(); return; }
+    if (cur < flat.length - 1) go(cur + 1, false);
+  } else if (cur > 0) {
+    go(cur - 1, true);
+  }
+};
+const replay = () => { frozen = false; syncMotionBtn(); slideT = 0; uOverride = null; clearText(); render(); };
+
+const sync = () => {
+  const f = flat[cur], c = F[f.ci], b = c.beats[f.bi];
+  $("cap-k").textContent = `Chapter ${String(f.ci + 1).padStart(2, "0")} of ${F.length} · ${c.name}`;
+  $("cap-h").textContent = b.h; $("cap-p").innerHTML = b.p; $("cap-f").textContent = c.files;
+  $("prev").disabled = cur <= 0;
+  $("next").disabled = cur >= flat.length - 1 && isSettled();
+  $("next-lbl").textContent = cur >= flat.length - 1 ? "End" : "Next";
+  segs.forEach((el, i) => { el.style.transform = `scaleX(${i < cur ? 1 : 0})`; });
+  chBtns.forEach((el, i) => { el.setAttribute("aria-current", i === f.ci ? "true" : "false"); el.style.setProperty("--p", i < f.ci ? 1 : 0); });
+  const sc = `${String(cur + 1).padStart(2, "0")} / ${String(flat.length).padStart(2, "0")}`;
+  if (sc !== slideStr) { slideStr = sc; $("time").textContent = sc; }
+  writeHash();
+};
+const render = () => {
+  const f = flat[cur], c = F[f.ci];
+  const dur = enterDurOf();
+  const u = uOverride !== null ? uOverride : (reduce ? 1 : clamp(slideT / dur, 0, 1));
+  if (cur !== syncedCur) { syncedCur = cur; sync(); }
+  fit();
+  const settled = u >= 0.999;
+  $("next").disabled = cur >= flat.length - 1 && settled;
+  const key = settled ? "s:" + cur : "";
+  grab = key && key !== pickKey ? [] : null;
+  const fade = slideT < 0.16 && !reduce && uOverride === null ? (1 - slideT / 0.16) * 0.35 : 0;
+  paint(c2d, cv.width, f.ci, f.bi, u, amb, fade);
+  if (grab) { pickKey = key; buildText(grab); pick.classList.add("on"); grab = null; }
+  segs[cur].style.transform = `scaleX(${Math.max(0.18, u)})`;
+  chBtns[f.ci].style.setProperty("--p", clamp((f.bi + Math.max(0.25, u)) / c.beats.length));
+};
+const frame = now => {
+  const dt = Math.min(0.1, Math.max(0, (now - last) / 1000)); last = now;
+  if (!reduce && !frozen) {
+    amb += dt;
+    const dur = enterDurOf();
+    if (slideT < dur) slideT = Math.min(dur, slideT + dt);
+  }
+  render(); requestAnimationFrame(frame);
+};
+
+$("prev").addEventListener("click", () => step(-1));
+$("next").addEventListener("click", () => step(1));
+$("motion").addEventListener("click", toggleMotion);
+$("restart").addEventListener("click", replay);
+$("theme").addEventListener("click", toggleTheme);
+document.addEventListener("click", e => { const b = e.target.closest("button"); if (b && e.detail > 0) b.blur(); }, true);
+document.addEventListener("keydown", e => {
+  if (e.metaKey || e.ctrlKey || e.altKey || e.target.closest("input, textarea, select, [contenteditable]")) return;
+  if (e.key === "ArrowLeft" || e.key === "PageUp") { e.preventDefault(); step(-1); }
+  else if (e.key === "ArrowRight" || e.key === "PageDown" || (e.key === " " && !e.target.closest("button, a"))) { e.preventDefault(); step(1); }
+  else if (e.key === "Home") { e.preventDefault(); go(0, false); }
+  else if (e.key === "End") { e.preventDefault(); go(flat.length - 1, true); }
+  else if (e.key === "p" || e.key === "P") { e.preventDefault(); toggleMotion(); }
+  else if (e.key === "r" || e.key === "R") { e.preventDefault(); replay(); }
+  else if (e.key === "t" || e.key === "T") { e.preventDefault(); toggleTheme(); }
+});
+let touchX = null, touchY = null;
+const cvWrap = document.querySelector(".cvscroll");
+cvWrap.addEventListener("touchstart", e => { if (e.touches.length === 1) { touchX = e.touches[0].clientX; touchY = e.touches[0].clientY; } }, { passive: true });
+cvWrap.addEventListener("touchend", e => {
+  if (touchX === null || !e.changedTouches.length) return;
+  const dx = e.changedTouches[0].clientX - touchX, dy = e.changedTouches[0].clientY - touchY;
+  touchX = touchY = null;
+  if (Math.abs(dx) > 45 && Math.abs(dx) > Math.abs(dy) * 1.3) step(dx < 0 ? 1 : -1);
+}, { passive: true });
+addEventListener("hashchange", () => { const i = beatOfHash(); if (i >= 0 && i !== cur) go(i); });
+
+const side = document.querySelector(".side"), chapToggle = $("chaptoggle");
+chapToggle.addEventListener("click", () => {
+  const open = !side.classList.contains("open");
+  side.classList.toggle("open", open);
+  chapToggle.setAttribute("aria-expanded", String(open));
+  if (open) chBtns[flat[cur].ci].scrollIntoView({ block: "nearest" });
+});
+matchMedia("(orientation: landscape) and (max-height: 560px) and (max-width: 1024px)").addEventListener("change", e => {
+  if (e.matches) setTimeout(() => document.querySelector(".stage").scrollIntoView({ block: "start", behavior: "smooth" }), 80);
+});
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { readColors(); syncThemeBtn(); render(); });
+new MutationObserver(() => { readColors(); syncThemeBtn(); }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+
+// Inspection helpers: FILM.seek(chapter, beat, u) and FILM.sheet(c0, c1)
+window.FILM = {
+  state: () => ({ slide: cur, totalSlides: flat.length, slideT: +slideT.toFixed(3), amb: +amb.toFixed(3) }),
+  seek(ci, bi, u = 1) { const idx = flat.findIndex(x => x.ci === ci && x.bi === bi); if (idx >= 0) { cur = idx; uOverride = clamp(u, 0, 1); slideT = enterDurOf(flat[idx]) * uOverride; render(); } },
+  sheet(c0 = 0, c1 = c0, wpx = 960, cols = 1) {
+    let el = $("sheet"); if (el) el.remove();
+    el = document.createElement("div"); el.id = "sheet";
+    el.style.cssText = `position:fixed;inset:0;overflow:auto;z-index:99;background:var(--bg);display:grid;grid-template-columns:repeat(${cols},max-content);gap:6px;padding:6px;align-content:start`;
+    readColors();
+    flat.filter(f => f.ci >= c0 && f.ci <= c1).forEach(f => {
+      const c = document.createElement("canvas"); c.width = wpx * 2; c.height = wpx * 2 * H / W; c.style.cssText = `width:${wpx}px;background:var(--panel);display:block`;
+      paint(c.getContext("2d"), c.width, f.ci, f.bi, 1, 1.7, 0); el.appendChild(c);
+    });
+    document.body.appendChild(el); return el.children.length;
+  },
+};
+
+cur = clamp(beatOfHash(), 0, flat.length - 1);
+readColors(); syncThemeBtn(); syncMotionBtn(); fit(); render();
+if (document.fonts && document.fonts.ready) document.fonts.ready.then(render);
+requestAnimationFrame(t => { last = t; frame(t); });
+})();
+</script>
+</body>
+</html>
