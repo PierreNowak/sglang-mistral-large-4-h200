@@ -599,6 +599,56 @@ def _gather_cast_kv_bf16_paged_vec_kernel(
     )
 
 
+@triton.jit
+def _gather_cast_kv_bf16_nope_rope_paged_vec_kernel(
+    kv_buffer_ptr,
+    out_ptr,
+    loc_ptr,
+    num_tokens,
+    total_rows,
+    buffer_stride: tl.constexpr,
+    out_stride: tl.constexpr,
+    NOPE_DIM: tl.constexpr,
+    ROPE_DIM: tl.constexpr,
+    TOKENS_PER_PROG: tl.constexpr,
+):
+    """Vectorized multi-token BF16 -> FP8 paged KV gather for NOPE + ROPE rows (e.g. 512 + 64).
+
+    Handles TOKENS_PER_PROG consecutive tokens per CTA (4x fewer CTAs than the
+    1-token-per-CTA get_mla_kv_buffer_kernel) and fuses trailing pad-row zeroing.
+    """
+    pid = tl.program_id(0)
+    rows = pid * TOKENS_PER_PROG + tl.arange(0, TOKENS_PER_PROG)
+    row_in_range = rows < total_rows
+    gathered = rows < num_tokens
+    loc = tl.load(loc_ptr + rows, mask=gathered, other=0).to(tl.int64)
+    rows64 = rows.to(tl.int64)
+
+    cols_n = tl.arange(0, NOPE_DIM)
+    src_n = tl.load(
+        kv_buffer_ptr + loc[:, None] * buffer_stride + cols_n[None, :],
+        mask=gathered[:, None],
+        other=0.0,
+    )
+    tl.store(
+        out_ptr + rows64[:, None] * out_stride + cols_n[None, :],
+        src_n,
+        mask=row_in_range[:, None],
+    )
+
+    cols_r = tl.arange(0, ROPE_DIM)
+    src_r = tl.load(
+        kv_buffer_ptr + loc[:, None] * buffer_stride + NOPE_DIM + cols_r[None, :],
+        mask=gathered[:, None],
+        other=0.0,
+    )
+    tl.store(
+        out_ptr + rows64[:, None] * out_stride + NOPE_DIM + cols_r[None, :],
+        src_r,
+        mask=row_in_range[:, None],
+    )
+
+
 def gather_cast_kv_fp8_pad_paged(
     out: torch.Tensor,
     kv_cache: torch.Tensor,
@@ -633,20 +683,48 @@ def gather_cast_kv_fp8_pad_paged(
         # kernel below runs one program per token -- 131072 CTAs at a 128k
         # context -- and CTA count, not access width, is what binds there.
         total_rows = out.shape[0]
-        _gather_cast_kv_bf16_paged_vec_kernel[
-            (triton.cdiv(total_rows, _GATHER_TOKENS_PER_PROG),)
-        ](
-            kv_cache,
-            out,
-            page_table_1_flattened,
-            num_tokens,
-            total_rows,
-            kv_cache.stride(0),
-            out.stride(0),
-            HEAD_DIM=head_dim,
-            TOKENS_PER_PROG=_GATHER_TOKENS_PER_PROG,
-            num_warps=4,
-        )
+        if total_rows > 0:
+            _gather_cast_kv_bf16_paged_vec_kernel[
+                (triton.cdiv(total_rows, _GATHER_TOKENS_PER_PROG),)
+            ](
+                kv_cache,
+                out,
+                page_table_1_flattened,
+                num_tokens,
+                total_rows,
+                kv_cache.stride(0),
+                out.stride(0),
+                HEAD_DIM=head_dim,
+                TOKENS_PER_PROG=_GATHER_TOKENS_PER_PROG,
+                num_warps=4,
+            )
+        return out
+
+    rope_dim = head_dim - nope_dim
+    if (
+        kv_cache.dtype == torch.bfloat16
+        and kv_cache.is_cuda
+        and rope_dim > 0
+        and (nope_dim & (nope_dim - 1)) == 0
+        and (rope_dim & (rope_dim - 1)) == 0
+    ):
+        total_rows = out.shape[0]
+        if total_rows > 0:
+            _gather_cast_kv_bf16_nope_rope_paged_vec_kernel[
+                (triton.cdiv(total_rows, _GATHER_TOKENS_PER_PROG),)
+            ](
+                kv_cache,
+                out,
+                page_table_1_flattened,
+                num_tokens,
+                total_rows,
+                kv_cache.stride(0),
+                out.stride(0),
+                NOPE_DIM=nope_dim,
+                ROPE_DIM=rope_dim,
+                TOKENS_PER_PROG=_GATHER_TOKENS_PER_PROG,
+                num_warps=4,
+            )
         return out
 
     # Local import: mla_buffer reaches into sglang.srt.runtime_context, and this
@@ -662,5 +740,6 @@ def gather_cast_kv_fp8_pad_paged(
             rows[:, :nope_dim],
             rows[:, nope_dim:] if head_dim > nope_dim else None,
         )
-    out[num_tokens:].zero_()
+    if out.shape[0] > num_tokens:
+        out[num_tokens:].zero_()
     return out

@@ -696,6 +696,7 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if self._wants_early_verify_metadata()
             and self._target_metadata_glue
             and self.model_runner.lora_manager is None
+            and hasattr(self.attn_backend, "enable_early_verify_metadata")
             else None
         )
         if self._early_verify_metadata is not None:
@@ -2260,7 +2261,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         """Whether this DSpark target verify runner's metadata prep runs through the
         glue graph: switched on, and its backend declares the prep host-free."""
         if (
-            not envs.SGLANG_OPT_DSV41_TARGET_VERIFY_METADATA_GLUE.get()
+            not (
+                envs.SGLANG_OPT_DSV41_TARGET_VERIFY_METADATA_GLUE.get()
+                or (
+                    envs.SGLANG_ENABLE_SM90_DSA_FAST_PATH.get()
+                    and getattr(
+                        self.attn_backend, "_dsa_verify_metadata_glue_opt_in", False
+                    )
+                )
+            )
             or self.model_runner.is_draft_worker
             or self.capture_forward_mode != ForwardMode.TARGET_VERIFY
             or not self.model_runner.spec_algorithm.is_dspark()

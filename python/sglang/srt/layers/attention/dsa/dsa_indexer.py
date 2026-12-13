@@ -221,6 +221,14 @@ class _IndexerTpSplit(NamedTuple):
     rows_per_rank: List[int]
     gather: bool = True  # False: rows stay local (backend ShardQ)
 
+    @property
+    def local_rows(self) -> int:
+        return max(0, self.row_hi - self.row_lo)
+
+    @property
+    def row_slice(self) -> slice:
+        return slice(self.row_lo, self.row_hi)
+
 
 if _is_cuda or _is_hip:
     # Plain-torch graph helpers: usable wherever the split-op surface is.
@@ -529,6 +537,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # Prefill extends with at least this many rows split the indexer (logits and
         # top-k) across the attention-TP ranks; None never splits.
         self.tp_split_min_rows: Optional[int] = None
+        # When True, the caller defers q_input_norm into the indexer on prefill
+        # extends so it runs only on this rank's [row_lo:row_hi] Q slice.
+        self._defer_q_input_norm: bool = False
         if config is not None:
             self.num_init_tokens = getattr(config, "index_init_tokens", 0)
             self.num_local_tokens = getattr(config, "index_local_tokens", 0)
@@ -903,6 +914,22 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             self._fused_fp8_rope_cache_key = key
         return self._fused_fp8_cos_cache, self._fused_fp8_sin_cache
 
+    def should_defer_q_input_norm(self, forward_batch: ForwardBatch) -> bool:
+        return (
+            self._defer_q_input_norm
+            and getattr(self, "q_input_norm", None) is not None
+            and forward_batch.forward_mode.is_extend_without_speculative()
+        )
+
+    @staticmethod
+    def _fill_unwritten_topk_rows(
+        topk_result: torch.Tensor, row_lo: int, row_hi: int
+    ) -> None:
+        if row_lo > 0:
+            topk_result[:row_lo].fill_(-1)
+        if row_hi < topk_result.shape[0]:
+            topk_result[row_hi:].fill_(-1)
+
     def _aiter_fused_fp8_prepare_and_store(
         self,
         x: Union[torch.Tensor, Tuple[torch.Tensor, ...]],
@@ -913,6 +940,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         *,
         num_tokens: Optional[int] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if self.should_defer_q_input_norm(forward_batch):
+            q_lora = self.q_input_norm(q_lora)
         query, _ = self.wq_b(q_lora)
         query = query.view(-1, self.n_heads, self.head_dim)
         if self.use_dsa_indexer_fusion:
@@ -1180,6 +1209,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     f"_get_q_k_bf16 received a {len(x)}-tuple; expected a plain tensor "
                     "or a 3-tuple (fp8, scale, bf16) from fused_rms_fp8_group_quant."
                 )
+        if self.should_defer_q_input_norm(forward_batch):
+            q_lora = self.q_input_norm(q_lora)
         weights_raw = None
         if enable_dual_stream:
             current_stream = torch.cuda.current_stream()
@@ -1372,6 +1403,50 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         return act_quant(query, self.block_size, self.scale_fmt)
 
+    def _norm_and_wq_b(self, q_in: torch.Tensor) -> torch.Tensor:
+        if not q_in.is_contiguous():
+            q_in = q_in.contiguous()
+        q_normed = self.q_input_norm(q_in)
+        return self.wq_b(q_normed)[0].view(-1, self.n_heads, self.head_dim)
+
+    def _prepare_q_proj(
+        self,
+        q_lora: torch.Tensor,
+        num_tokens: Optional[int],
+        q_row_range: Optional[Tuple[int, int]],
+        defer_q_norm: bool,
+        *,
+        q_row_slice: Optional[slice] = None,
+    ) -> torch.Tensor:
+        if q_row_slice is None and q_row_range is not None:
+            q_row_slice = slice(q_row_range[0], q_row_range[1])
+        if q_row_slice is not None:
+            q_in = q_lora[q_row_slice]
+            if q_in.shape[0] == 0:
+                return torch.empty(
+                    (0, self.n_heads, self.head_dim),
+                    dtype=q_lora.dtype,
+                    device=q_lora.device,
+                )
+            if defer_q_norm:
+                return self._norm_and_wq_b(q_in)
+            if not q_in.is_contiguous():
+                q_in = q_in.contiguous()
+            return self.wq_b(q_in)[0].view(-1, self.n_heads, self.head_dim)
+        if defer_q_norm:
+            q_in = q_lora[:num_tokens] if num_tokens is not None else q_lora
+            if q_in.shape[0] == 0:
+                return torch.empty(
+                    (0, self.n_heads, self.head_dim),
+                    dtype=q_lora.dtype,
+                    device=q_lora.device,
+                )
+            return self._norm_and_wq_b(q_in)
+        q = self.wq_b(q_lora)[0].view(-1, self.n_heads, self.head_dim)
+        if num_tokens is not None:
+            q = q[:num_tokens]
+        return q
+
     def _fused_q_prepare_and_store(
         self,
         x: torch.Tensor,
@@ -1383,20 +1458,27 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         *,
         num_tokens: Optional[int] = None,
         enable_dual_stream: bool = True,
+        q_row_range: Optional[Tuple[int, int]] = None,
+        q_row_slice: Optional[slice] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         # num_tokens (graph split-op contract) slices q/k/positions/out_cache_loc
-        # to the unpadded count; the returned q_fp8/weights are sliced to match.
+        # to the unpadded count; when q_row_slice/q_row_range is given (TP-split Q
+        # path), K still populates all num_tokens rows while Q runs only on the
+        # local rank's slice (contiguous [q_lo:q_hi] or cyclic [rank:q_offset:tp]).
+        if q_row_slice is None and q_row_range is not None:
+            q_row_slice = slice(q_row_range[0], q_row_range[1])
+        is_strided_q = q_row_slice is not None and q_row_slice.step not in (None, 1)
         out_cache_loc = forward_batch.out_cache_loc
         if num_tokens is not None:
             positions = positions[:num_tokens]
             out_cache_loc = out_cache_loc[:num_tokens]
+        defer_q_norm = self.should_defer_q_input_norm(forward_batch)
 
         if self.alt_stream is None or not enable_dual_stream:
             key, weights_raw = self._fused_k_weights(x)
             if num_tokens is not None:
                 key = key[:num_tokens]
                 weights_raw = weights_raw[:num_tokens]
-            weights_raw = self._apply_ssmax_to_head_gates(weights_raw, positions)
             self._fused_k_prepare_and_store(
                 key,
                 positions,
@@ -1405,10 +1487,33 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 act_quant,
                 out_cache_loc=out_cache_loc,
             )
-            q = self.wq_b(q_lora)[0].view(-1, self.n_heads, self.head_dim)
-            if num_tokens is not None:
-                q = q[:num_tokens]
-            return self._fused_q_quant(q, weights_raw, positions)
+            if q_row_slice is not None:
+                q_weights_raw = weights_raw[q_row_slice]
+                q_positions = positions[q_row_slice]
+                if is_strided_q:
+                    q_weights_raw = q_weights_raw.contiguous()
+                    q_positions = q_positions.contiguous()
+            else:
+                q_weights_raw = weights_raw
+                q_positions = positions
+            q = self._prepare_q_proj(
+                q_lora, num_tokens, None, defer_q_norm, q_row_slice=q_row_slice
+            )
+            if q.shape[0] == 0:
+                return (
+                    torch.empty(
+                        (0, self.n_heads, self.head_dim),
+                        dtype=fp8_dtype,
+                        device=q.device,
+                    ),
+                    torch.empty(
+                        (0, self.n_heads, 1),
+                        dtype=torch.float32,
+                        device=q.device,
+                    ),
+                )
+            q_weights_raw = self._apply_ssmax_to_head_gates(q_weights_raw, q_positions)
+            return self._fused_q_quant(q, q_weights_raw, q_positions)
 
         # Two overlap stages: wq_b GEMM (alt) || wk_weights_proj GEMM (current),
         # then fused Q kernel (current) || fused K kernel + cache store (alt).
@@ -1421,17 +1526,41 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         if num_tokens is not None:
             key = key[:num_tokens]
             weights_raw = weights_raw[:num_tokens]
-        weights_raw = self._apply_ssmax_to_head_gates(weights_raw, positions)
+        if q_row_slice is not None:
+            q_weights_raw = weights_raw[q_row_slice]
+            q_positions = positions[q_row_slice]
+            if is_strided_q:
+                q_weights_raw = q_weights_raw.contiguous()
+                q_positions = q_positions.contiguous()
+        else:
+            q_weights_raw = weights_raw
+            q_positions = positions
+        if q_weights_raw.shape[0] > 0:
+            q_weights_raw = self._apply_ssmax_to_head_gates(q_weights_raw, q_positions)
 
         # Issued after the main GEMM so the join stays on the main lane at graph replay.
         with torch.cuda.stream(self.alt_stream):
-            q = self.wq_b(q_lora)[0].view(-1, self.n_heads, self.head_dim)
-            if num_tokens is not None:
-                q = q[:num_tokens]
+            q = self._prepare_q_proj(
+                q_lora, num_tokens, None, defer_q_norm, q_row_slice=q_row_slice
+            )
 
         current_stream.wait_stream(self.alt_stream)
         self.alt_stream.wait_stream(current_stream)
-        q_fp8, weights = self._fused_q_quant(q, weights_raw, positions)
+        if q.shape[0] == 0:
+            q_fp8 = torch.empty(
+                (0, self.n_heads, self.head_dim),
+                dtype=fp8_dtype,
+                device=q.device,
+            )
+            weights = torch.empty(
+                (0, self.n_heads, 1),
+                dtype=torch.float32,
+                device=q.device,
+            )
+        else:
+            if not torch.cuda.is_current_stream_capturing():
+                q.record_stream(current_stream)
+            q_fp8, weights = self._fused_q_quant(q, q_weights_raw, q_positions)
         with torch.cuda.stream(self.alt_stream):
             self._fused_k_prepare_and_store(
                 key,
@@ -1721,11 +1850,19 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             batch_size, chunk_next_n = q.shape[:2]
             if batch_size == 0:
                 return torch.empty((0, max_len), dtype=torch.float32, device=q.device)
-            if batch_size <= self.sm_count or (
-                dcp_size > 1
-                and chunk_next_n <= 8
-                and batch_size <= 1024
-                and get_platform().is_sm100
+            if (
+                batch_size <= self.sm_count
+                or (
+                    envs.SGLANG_ENABLE_SM90_DSA_FAST_PATH.get()
+                    and get_platform().is_sm90
+                    and batch_size <= 2048
+                )
+                or (
+                    dcp_size > 1
+                    and chunk_next_n <= 8
+                    and batch_size <= 1024
+                    and get_platform().is_sm100
+                )
             ):
                 return self._paged_mqa_logits(
                     q,
@@ -2001,6 +2138,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         metadata: BaseIndexerMetadata,
         topk_result: Optional[torch.Tensor] = None,
         x: Optional[torch.Tensor] = None,
+        pre_sliced_tp_split: Optional[_IndexerTpSplit] = None,
+        fill_unwritten_topk: bool = False,
     ) -> torch.Tensor:
         if TYPE_CHECKING:
             assert isinstance(get_token_to_kv_pool(), DSATokenToKVPool)
@@ -2050,10 +2189,27 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         assert device_index is not None, "q_fp8 must be on an indexed CUDA device"
 
         if topk_result is None:
-            topk_result = torch.full(
-                (token_nums, self.index_topk), -1, device=device, dtype=torch.int32
-            )
+            if pre_sliced_tp_split is not None:
+                x_meta = x[0] if isinstance(x, tuple) else x
+                total_tokens = (
+                    x_meta.shape[0]
+                    if x_meta is not None
+                    else sum(pre_sliced_tp_split.rows_per_rank)
+                )
+            else:
+                total_tokens = token_nums
+            if envs.SGLANG_ENABLE_SM90_DSA_FAST_PATH.get() and get_platform().is_sm90:
+                topk_result = torch.empty(
+                    (total_tokens, self.index_topk), device=device, dtype=torch.int32
+                )
+                fill_unwritten_topk = True
+            else:
+                topk_result = torch.full(
+                    (total_tokens, self.index_topk), -1, device=device, dtype=torch.int32
+                )
         if batch_size == 0:
+            if fill_unwritten_topk:
+                topk_result.fill_(-1)
             return topk_result
 
         ks, ke = metadata.get_indexer_kvcache_range()
@@ -2094,11 +2250,21 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         token_to_batch_idx = metadata.get_token_to_batch_idx()
         q_offset = ks.shape[0]
         k_offset = kv_fp8.num_keys if self.fp4_index_k else k_fp8.shape[0]
+        if pre_sliced_tp_split is not None:
+            assert self.linear_gate is None, (
+                "pre_sliced_tp_split is incompatible with FlashIndexer head selection"
+            )
+            expected_rows = pre_sliced_tp_split.local_rows
+            assert q_fp8.shape[0] == expected_rows and weights.shape[0] == expected_rows, (
+                f"pre_sliced_tp_split row mismatch: q={q_fp8.shape[0]}, "
+                f"weights={weights.shape[0]}, expected={expected_rows}"
+            )
         if self.linear_gate is not None:
             # Once, before K-axis chunking.
             q_fp8, weights = self._select_flashindexer_heads(q_fp8, weights, x)
         if (
-            self.sampled_prefill_topk is not None
+            pre_sliced_tp_split is None
+            and self.sampled_prefill_topk is not None
             and isinstance(metadata, DSAIndexerMetadata)
             and not metadata.force_unfused_topk
         ):
@@ -2128,13 +2294,21 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     topk_result[row_lo:row_hi],
                     row_lo=row_lo,
                 )
+                if fill_unwritten_topk:
+                    self._fill_unwritten_topk_rows(topk_result, row_lo, row_hi)
                 return topk_result
         # Every DCP rank holds the whole index K: score 1/W of the rows each, then
         # all-gather the top-k.
         split = _is_hip and getattr(metadata, "dcp_size", 1) > 1
         topk_dst = topk_result
         tp_split = None
-        if split:
+        q_base = 0
+        if pre_sliced_tp_split is not None:
+            assert not split
+            tp_split = pre_sliced_tp_split
+            row_lo, row_hi = tp_split.row_lo, tp_split.row_hi
+            q_base = row_lo
+        elif split:
             row_per, row_slot, row_lo, row_hi = dcp_split_rows(q_offset)
             # Gather in place unless the strides would spill past the real rows.
             if (
@@ -2151,13 +2325,15 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 shard_q_bounds=getattr(
                     getattr(metadata, "attn_metadata", None), "shard_q_bounds", None
                 ),
+                topk_result=topk_result,
             )
             if tp_split is None:
                 row_lo, row_hi = 0, q_offset
             else:
                 row_lo, row_hi = tp_split.row_lo, tp_split.row_hi
+        local_rows = tp_split.local_rows if tp_split is not None else (row_hi - row_lo)
         need_chunk, logits_budget_bytes = mqa_logits_should_chunk(
-            num_rows=row_hi - row_lo,
+            num_rows=local_rows,
             num_cols=k_offset,
             get_budget_bytes=lambda: (
                 self._get_mqa_logits_budget_bytes(device_index)
@@ -2208,11 +2384,27 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             assert logits.shape[1] == k_offset
 
             self._mask_init_and_local_tokens(logits, seq_lens_expanded, ks)
+            if (
+                envs.SGLANG_ENABLE_SM90_DSA_FAST_PATH.get()
+                and get_platform().is_sm90
+                and isinstance(metadata, DSAIndexerMetadata)
+            ):
+                out_slice = topk_result[:q_offset]
+                raw_topk_result = metadata.topk_transform(
+                    logits, self.index_topk, ks=ks, out=out_slice
+                )
+                if raw_topk_result.data_ptr() != out_slice.data_ptr():
+                    out_slice.copy_(raw_topk_result)
+                if fill_unwritten_topk:
+                    self._fill_unwritten_topk_rows(topk_result, 0, q_offset)
+                return topk_result
             raw_topk_result = metadata.topk_transform(logits, self.index_topk, ks=ks)
             topk_result[:q_offset] = raw_topk_result
+            if fill_unwritten_topk:
+                self._fill_unwritten_topk_rows(topk_result, 0, q_offset)
             return topk_result
 
-        max_rows = max(1, row_hi - row_lo)
+        max_rows = max(1, local_rows)
         if need_chunk:
             bytes_per_row = k_offset * self._MQA_LOGITS_BYTES_PER_ELEM
             max_rows = max(1, int(logits_budget_bytes // max(bytes_per_row, 1)))
@@ -2232,25 +2424,51 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
 
         dst, dst_base = topk_dst, 0
+        use_p2p_agv = False
         if tp_split is not None and tp_split.gather:
             if _use_aiter_gfx95:
                 gather_buf, dst = dsa_indexer_hip.tp_split_topk_rows(
-                    tp_split, row_hi - row_lo, self.index_topk, device
+                    tp_split, local_rows, self.index_topk, device
                 )
             else:
-                dst = torch.empty(
-                    (row_hi - row_lo, self.index_topk), device=device, dtype=torch.int32
-                )
+                if (
+                    envs.SGLANG_ENABLE_SM90_DSA_FAST_PATH.get()
+                    and get_platform().is_sm90
+                    and not get_exec().deterministic.enable_deterministic_inference
+                ):
+                    from sglang.kernels.ops.communication.nvlink_allgatherv_pull import (
+                        alloc_nvlink_allgatherv_pull_input,
+                        can_use_nvlink_allgatherv_pull,
+                    )
+
+                    use_p2p_agv = can_use_nvlink_allgatherv_pull(
+                        tp_split.group,
+                        tp_split.rows_per_rank,
+                        self.index_topk,
+                        topk_result[:q_offset],
+                    )
+                if use_p2p_agv:
+                    dst = alloc_nvlink_allgatherv_pull_input(
+                        tp_split.group, local_rows, self.index_topk
+                    )
+                else:
+                    dst = torch.empty(
+                        (local_rows, self.index_topk),
+                        device=device,
+                        dtype=torch.int32,
+                    )
             dst_base = row_lo
 
         start = row_lo
         while start < row_hi:
             end = min(start + max_rows, row_hi)
+            q_start = start - q_base
+            q_end = end - q_base
 
             with self._with_real_sm_count():
                 if _is_gfx95_supported:
                     logits_chunk = dsa_indexer_hip.ragged_mqa_logits(
-                        self, q_fp8[start:end], weights[start:end], kv_fp8,
+                        self, q_fp8[q_start:q_end], weights[q_start:q_end], kv_fp8,
                         ks[start:end], ke[start:end], metadata,
                         ks_cpu=None if ks_cpu is None else ks_cpu[start:end],
                     )  # fmt: skip
@@ -2260,28 +2478,28 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     kv, scale = kv_fp8
                     # clean_logits=False: topk transform handles masking (see above)
                     logits_chunk = fp8_mqa_logits(
-                        q_fp8[start:end],
+                        q_fp8[q_start:q_end],
                         kv,
                         scale,
-                        weights[start:end],
+                        weights[q_start:q_end],
                         ks[start:end],
                         ke[start:end],
                         clean_logits=False,
                     )
                 elif _is_xpu:
                     logits_chunk = sgl_fp8_mqa_logits(
-                        q_fp8[start:end],
+                        q_fp8[q_start:q_end],
                         kv_fp8,
-                        weights[start:end],
+                        weights[q_start:q_end],
                         ks[start:end],
                         ke[start:end],
                         clean_logits=False,
                     )
                 else:
                     logits_chunk = self._mqa_logits(
-                        q_fp8[start:end],
+                        q_fp8[q_start:q_end],
                         kv_fp8,
-                        weights[start:end],
+                        weights[q_start:q_end],
                         ks[start:end],
                         ke[start:end],
                     )
@@ -2301,16 +2519,35 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 cu_seqlens_q_chunk = cu_seqlens_q_full[start:end]
                 batch_idx_chunk = token_to_batch_idx[start:end]
 
-            raw_topk_chunk = metadata.topk_transform(
-                logits_chunk,
-                self.index_topk,
-                ks=ks[start:end],
-                cu_seqlens_q=cu_seqlens_q_chunk,
-                ke_offset=lengths_chunk,
-                batch_idx_list=batch_idx_chunk,
-                topk_indices_offset_override=topk_offset_chunk,
-            )
-            dst[start - dst_base : end - dst_base] = raw_topk_chunk
+            if (
+                envs.SGLANG_ENABLE_SM90_DSA_FAST_PATH.get()
+                and get_platform().is_sm90
+                and isinstance(metadata, DSAIndexerMetadata)
+            ):
+                out_slice = dst[start - dst_base : end - dst_base]
+                raw_topk_chunk = metadata.topk_transform(
+                    logits_chunk,
+                    self.index_topk,
+                    ks=ks[start:end],
+                    cu_seqlens_q=cu_seqlens_q_chunk,
+                    ke_offset=lengths_chunk,
+                    batch_idx_list=batch_idx_chunk,
+                    topk_indices_offset_override=topk_offset_chunk,
+                    out=out_slice,
+                )
+                if raw_topk_chunk.data_ptr() != out_slice.data_ptr():
+                    out_slice.copy_(raw_topk_chunk)
+            else:
+                raw_topk_chunk = metadata.topk_transform(
+                    logits_chunk,
+                    self.index_topk,
+                    ks=ks[start:end],
+                    cu_seqlens_q=cu_seqlens_q_chunk,
+                    ke_offset=lengths_chunk,
+                    batch_idx_list=batch_idx_chunk,
+                    topk_indices_offset_override=topk_offset_chunk,
+                )
+                dst[start - dst_base : end - dst_base] = raw_topk_chunk
             del logits_chunk
             start = end
 
@@ -2324,9 +2561,25 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
         elif tp_split is not None and tp_split.gather:
             # Rank order == row order, so the gather rebuilds rows [0, q_offset).
-            tp_split.group.all_gatherv(
-                dst, sizes=tp_split.rows_per_rank, output=topk_result[:q_offset]
-            )
+            if use_p2p_agv:
+                from sglang.kernels.ops.communication.nvlink_allgatherv_pull import (
+                    run_nvlink_allgatherv_pull,
+                )
+
+                run_nvlink_allgatherv_pull(
+                    tp_split.group,
+                    tp_split.rows_per_rank,
+                    topk_result[:q_offset],
+                )
+            else:
+                tp_split.group.all_gatherv(
+                    dst, sizes=tp_split.rows_per_rank, output=topk_result[:q_offset]
+                )
+        if fill_unwritten_topk:
+            if tp_split is not None and not tp_split.gather:
+                self._fill_unwritten_topk_rows(topk_result, row_lo, row_hi)
+            else:
+                self._fill_unwritten_topk_rows(topk_result, 0, q_offset)
         return topk_result
 
     def _select_flashindexer_heads(
@@ -2473,11 +2726,46 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         k_fp8, k_scale = gathered.split([k_bytes.shape[1], s_bytes.shape[1]], dim=-1)
         return k_fp8.contiguous(), k_scale.contiguous()
 
+    def _resolve_pre_sliced_tp_split(
+        self,
+        forward_batch: ForwardBatch,
+        metadata: Optional[BaseIndexerMetadata],
+        num_tokens: Optional[int],
+        topk_result: Optional[torch.Tensor] = None,
+    ) -> Optional[_IndexerTpSplit]:
+        if (
+            not (envs.SGLANG_ENABLE_SM90_DSA_FAST_PATH.get() and get_platform().is_sm90)
+            or get_exec().deterministic.enable_deterministic_inference
+            or metadata is None
+            or num_tokens is None
+            or not forward_batch.forward_mode.is_extend_without_speculative()
+            or self.linear_gate is not None
+            or self.sampled_prefill_topk is not None
+            or (_is_hip and getattr(metadata, "dcp_size", 1) > 1)
+        ):
+            return None
+        kv_range = metadata.get_indexer_kvcache_range()
+        if kv_range is None:
+            return None
+        ks, _ = kv_range
+        q_offset = int(ks.shape[0])
+        if q_offset == 0 or q_offset > num_tokens:
+            return None
+        return self._indexer_tp_split(
+            forward_batch=forward_batch,
+            q_offset=q_offset,
+            shard_q_bounds=getattr(
+                getattr(metadata, "attn_metadata", None), "shard_q_bounds", None
+            ),
+            topk_result=topk_result,
+        )
+
     def _indexer_tp_split(
         self,
         forward_batch: ForwardBatch,
         q_offset: int,
         shard_q_bounds: Optional[List[int]] = None,
+        topk_result: Optional[torch.Tensor] = None,
     ) -> Optional[_IndexerTpSplit]:
         # Every input is identical across the group, so all ranks take the same
         # branch and the all-gather cannot diverge.
@@ -2494,9 +2782,21 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
         if not (_is_cuda or _is_gfx95_supported) or self.tp_split_min_rows is None:
             return None
-        # gfx950 breakable-graph replay keeps the capture mode on while this runs eagerly.
-        if (get_is_capture_mode() and not _is_gfx95_supported) or (
+        if get_exec().deterministic.enable_deterministic_inference:
+            return None
+        # Breakable-graph replay keeps the capture mode on while the indexer split op runs eagerly.
+        allow_bcg_replay = _is_gfx95_supported or (
+            envs.SGLANG_ENABLE_SM90_DSA_FAST_PATH.get()
+            and get_platform().is_sm90
+            and is_in_breakable_cuda_graph()
+        )
+        if (get_is_capture_mode() and not allow_bcg_replay) or (
             torch.cuda.is_current_stream_capturing()
+        ):
+            return None
+        if (
+            forward_batch.seq_lens_cpu is None
+            or forward_batch.extend_seq_lens_cpu is None
         ):
             return None
         group = get_parallel().attn_tp_group
@@ -2513,11 +2813,21 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             )
         ):
             return None
+        max_rows_per_part = (
+            1536
+            if (
+                envs.SGLANG_ENABLE_SM90_DSA_FAST_PATH.get()
+                and get_platform().is_sm90
+                and _is_cuda
+            )
+            else None
+        )
         bounds = kv_balanced_row_bounds(
             forward_batch.seq_lens_cpu,
             forward_batch.extend_seq_lens_cpu,
             q_offset,
             tp,
+            max_rows_per_part=max_rows_per_part,
         )
         rank = group.rank_in_group
         print_info_once(
@@ -2618,6 +2928,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             # PCG/BCG: fill the valid prefix of the padded static buffer and
             # leave padded rows at the -1 sentinel.
             topk_result[: raw_topk_result.shape[0]] = raw_topk_result
+            if (
+                envs.SGLANG_ENABLE_SM90_DSA_FAST_PATH.get()
+                and get_platform().is_sm90
+                and raw_topk_result.shape[0] < topk_result.shape[0]
+            ):
+                topk_result[raw_topk_result.shape[0] :].fill_(-1)
             return None
         return raw_topk_result
 
@@ -2889,6 +3205,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         weights_proj_lora = not self.use_dsa_indexer_fusion and getattr(
             self.weights_proj, "set_lora", False
         )
+        pre_sliced_tp_split = None
 
         if (
             self._aiter_fused_fp8_active(forward_batch)
@@ -2914,8 +3231,25 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             and isinstance(x, torch.Tensor)
             and not is_cp_active(forward_batch)
         ):
+            if (
+                forward_batch.forward_mode.is_extend_without_speculative()
+                and forward_batch.attn_cp_metadata is None
+            ):
+                pre_sliced_tp_split = self._resolve_pre_sliced_tp_split(
+                    forward_batch, metadata, x_meta.shape[0]
+                )
             q_fp8, weights = self._fused_q_prepare_and_store(
-                x, q_lora, positions, forward_batch, layer_id, act_quant
+                x,
+                q_lora,
+                positions,
+                forward_batch,
+                layer_id,
+                act_quant,
+                q_row_slice=(
+                    pre_sliced_tp_split.row_slice
+                    if pre_sliced_tp_split is not None
+                    else None
+                ),
             )
         elif self.rocm_nope_prologue is not None and self.rocm_nope_prologue.applies(
             x, forward_batch, in_piecewise_or_breakable_cuda_graph, weights_proj_lora
@@ -2929,12 +3263,23 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             if weights_proj_lora:
                 raise RuntimeError(GRAPH_WEIGHTS_PROJ_LORA_ERROR)
             if return_indices:
-                topk_result = torch.full(
-                    (x_meta.shape[0], self.index_topk),
-                    -1,
-                    device=x_meta.device,
-                    dtype=torch.int32,
-                )
+                if (
+                    envs.SGLANG_ENABLE_SM90_DSA_FAST_PATH.get()
+                    and get_platform().is_sm90
+                ):
+                    # Split op writes [0:q_offset] and fills only unwritten tail rows with -1.
+                    topk_result = torch.empty(
+                        (x_meta.shape[0], self.index_topk),
+                        device=x_meta.device,
+                        dtype=torch.int32,
+                    )
+                else:
+                    topk_result = torch.full(
+                        (x_meta.shape[0], self.index_topk),
+                        -1,
+                        device=x_meta.device,
+                        dtype=torch.int32,
+                    )
             else:
                 topk_result = torch.empty(
                     (0, self.index_topk), device=x_meta.device, dtype=torch.int32
@@ -3149,6 +3494,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     weights,
                     metadata,
                     x=x,
+                    pre_sliced_tp_split=pre_sliced_tp_split,
                 )
         else:
             raise NotImplementedError("DSA indexer only supports CUDA, HIP, and NPU")

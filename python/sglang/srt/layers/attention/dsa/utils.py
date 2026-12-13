@@ -180,11 +180,20 @@ def _extend_row_kv(
 
 
 def kv_balanced_row_bounds(
-    seq_lens_cpu: torch.Tensor, extend_lens: list[int], num_rows: int, parts: int
+    seq_lens_cpu: torch.Tensor,
+    extend_lens: list[int],
+    num_rows: int,
+    parts: int,
+    max_rows_per_part: Optional[int] = None,
 ) -> list[int]:
     """Contiguous row bounds 0 = b_0 < ... < b_parts = num_rows of an extend
     batch, balanced by each row's KV length (what the indexer logits and top-k
-    cost scale with); host-only math."""
+    cost scale with); host-only math.
+
+    When ``max_rows_per_part`` is given and feasible (``num_rows <= parts * cap``),
+    the cuts are projected onto the exact feasible envelope so that every part
+    satisfies ``1 <= bounds[r] - bounds[r - 1] <= max_rows_per_part``.
+    """
     row_kv = _extend_row_kv(seq_lens_cpu, extend_lens, num_rows)
     if row_kv is not None:
         cum = torch.cumsum(row_kv, 0)
@@ -192,6 +201,27 @@ def kv_balanced_row_bounds(
         cuts = torch.searchsorted(cum, targets, right=True).tolist()
     else:
         cuts = [num_rows * r // parts for r in range(1, parts)]
+
+    cap = max_rows_per_part
+    if cap is not None and cap >= 1 and parts >= 1 and parts <= num_rows <= parts * cap:
+        bounds = [0] + list(cuts) + [num_rows]
+        # Clamp each interior boundary to its exact feasible envelope [lo_r, hi_r].
+        for r in range(1, parts):
+            lo_r = max(r, num_rows - (parts - r) * cap)
+            hi_r = min(num_rows - (parts - r), r * cap)
+            bounds[r] = min(max(bounds[r], lo_r), hi_r)
+        # Forward projection: enforce 1 <= bounds[r] - bounds[r - 1] <= cap within envelope.
+        for r in range(1, parts):
+            lo_r = max(r, num_rows - (parts - r) * cap, bounds[r - 1] + 1)
+            hi_r = min(num_rows - (parts - r), r * cap, bounds[r - 1] + cap)
+            bounds[r] = min(max(bounds[r], lo_r), hi_r)
+        # Backward projection: preserve 1 <= bounds[r + 1] - bounds[r] <= cap from tail.
+        for r in range(parts - 1, 0, -1):
+            lo_r = max(r, bounds[r + 1] - cap)
+            hi_r = min(num_rows - (parts - r), bounds[r + 1] - 1)
+            bounds[r] = min(max(bounds[r], lo_r), hi_r)
+        return bounds
+
     bounds = [0]
     for r, cut in enumerate(cuts, start=1):
         bounds.append(min(max(cut, bounds[-1] + 1), num_rows - (parts - r)))

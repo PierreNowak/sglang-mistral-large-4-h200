@@ -57,6 +57,77 @@ struct SmemTransposeFp8_64x64 {
       Layout<stsm_value_shape, stsm_value_stride>{}));
   TiledCopySTSM tiled_copy_stsm;
 
+  // Precompute bank-conflict-free SM90_U32x4_STSM_N byte offsets within a 64x64 SW64 tile.
+  //
+  // Why parity-flipping for r >= 4 eliminates 100% of STSM bank conflicts on SW64:
+  //   Layout_K_SW64_Atom<fp8_t> is 64B/row = 16 banks/row: even rows occupy banks 0..15
+  //   and odd rows occupy banks 16..31.  The original FA3 SW128 STSM layout wrote 8 even
+  //   rows {0,2,4,6,8,10,12,14} in mat0/mat2 and 8 odd rows {1,3,5,7,9,11,13,15} in
+  //   mat1/mat3, causing an exact 2-way bank conflict on every STSM phase (14.7M excessive
+  //   wavefronts in NCU at T=8192).  Swapping even/odd rows for t2 >= 4 ((tid & 16) != 0)
+  //   in __byte_perm and matching the STSM row address via `2*r + ((mat & 1) ^ (r >> 2))`
+  //   writes 4 even + 4 odd rows per phase (all 32 banks hit once -> 0 conflicts) while
+  //   landing every byte at the bit-identical destination address in sVt.
+  CUTLASS_DEVICE static void compute_stsm_offsets(int tid, int& off0, int& off1) {
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int mat = lane >> 3;
+    const int r = lane & 7;
+    const int stsm_row = warp * 16 + 2 * r + ((mat & 1) ^ (r >> 2));
+    const int stsm_col0 = (mat >> 1) * 16;
+    const int stsm_col1 = stsm_col0 + 32;
+    SmemLayoutAtomVt layout_vt;
+    off0 = static_cast<int>(layout_vt(stsm_row, stsm_col0));
+    off1 = static_cast<int>(layout_vt(stsm_row, stsm_col1));
+  }
+
+  template <class SmemTensor>
+  CUTLASS_DEVICE void transpose_pair_bcf(
+      SmemTensor&& s_in0,
+      Element* vt_tile0,
+      SmemTensor&& s_in1,
+      Element* vt_tile1,
+      int stsm_off0,
+      int stsm_off1) {
+    using namespace cute;
+
+    const int tid = threadIdx.x % cutlass::NumThreadsPerWarpGroup;
+    auto thr_copy_ldsm = tiled_copy_ldsm.get_thread_slice(tid);
+
+    auto tXsX0 = thr_copy_ldsm.partition_S(s_in0);
+    auto tXrX0 = make_tensor<Element>(shape(tXsX0));
+    auto tXsX1 = thr_copy_ldsm.partition_S(s_in1);
+    auto tXrX1 = make_tensor<Element>(shape(tXsX1));
+
+    cute::copy(tiled_copy_ldsm, tXsX0, tXrX0);
+    cute::copy(tiled_copy_ldsm, tXsX1, tXrX1);
+
+    auto tXrX0_u32 = recast<uint32_t>(tXrX0);
+    auto tXrX1_u32 = recast<uint32_t>(tXrX1);
+    static_assert(size(tXrX0_u32) == 8, "Expected 8 uint32_t (32 fp8) per thread per 64x64 tile");
+
+    const uint32_t perm0 = (tid & 16) ? 0x7531u : 0x6420u;
+    const uint32_t perm1 = (tid & 16) ? 0x6420u : 0x7531u;
+
+    uint32_t r0[8], r1[8];
+    CUTLASS_PRAGMA_UNROLL
+    for (int k = 0; k < 4; ++k) {
+      const uint32_t u0 = tXrX0_u32(2 * k);
+      const uint32_t l0 = tXrX0_u32(2 * k + 1);
+      const uint32_t u1 = tXrX1_u32(2 * k);
+      const uint32_t l1 = tXrX1_u32(2 * k + 1);
+      r0[2 * k] = __byte_perm(u0, l0, perm0);
+      r0[2 * k + 1] = __byte_perm(u0, l0, perm1);
+      r1[2 * k] = __byte_perm(u1, l1, perm0);
+      r1[2 * k + 1] = __byte_perm(u1, l1, perm1);
+    }
+
+    SM90_U32x4_STSM_N::copy(r0[0], r0[1], r0[2], r0[3], *reinterpret_cast<uint128_t*>(vt_tile0 + stsm_off0));
+    SM90_U32x4_STSM_N::copy(r0[4], r0[5], r0[6], r0[7], *reinterpret_cast<uint128_t*>(vt_tile0 + stsm_off1));
+    SM90_U32x4_STSM_N::copy(r1[0], r1[1], r1[2], r1[3], *reinterpret_cast<uint128_t*>(vt_tile1 + stsm_off0));
+    SM90_U32x4_STSM_N::copy(r1[4], r1[5], r1[6], r1[7], *reinterpret_cast<uint128_t*>(vt_tile1 + stsm_off1));
+  }
+
   template <class SmemTensor, class SmemTensorOut>
   CUTLASS_DEVICE void
   transpose_pair(SmemTensor&& s_in0, SmemTensorOut&& s_out0, SmemTensor&& s_in1, SmemTensorOut&& s_out1) {

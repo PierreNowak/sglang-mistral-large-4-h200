@@ -78,23 +78,24 @@ __forceinline__ __device__ void gemm_ss(
 
 template <typename Tensor0, typename Tensor1, typename Tensor2, typename TiledMma>
 __forceinline__ __device__ void gemm_rs(
-    bool clear_accum, TiledMma tiled_mma, Tensor0 rA_frag, Tensor1 const& sB, Tensor2& rC_frag, int idx_in_warpgroup) {
+    bool clear_accum, TiledMma tiled_mma, Tensor0& rA_frag, Tensor1 const& sB, Tensor2& rC_frag, int idx_in_warpgroup) {
   using namespace cute;
   ThrMMA thr_mma = tiled_mma.get_slice(idx_in_warpgroup);
   Tensor sB_frag = thr_mma.partition_fragment_B(sB);
-  static_assert(size<2>(rA_frag) == size<2>(sB_frag));
+  constexpr int kNumK = decltype(size<2>(rA_frag))::value;
+  static_assert(kNumK == decltype(size<2>(sB_frag))::value);
 
-  warpgroup_fence_operand(const_cast<Tensor0&>(rA_frag));
+  warpgroup_fence_operand(rA_frag);
   warpgroup_fence_operand(rC_frag);
   warpgroup_arrive();
   tiled_mma.accumulate_ = clear_accum ? GMMA::ScaleOut::Zero : GMMA::ScaleOut::One;
   CUTLASS_PRAGMA_UNROLL
-  for (int k = 0; k < size<2>(rA_frag); ++k) {
+  for (int k = 0; k < kNumK; ++k) {
     cute::gemm(tiled_mma, rA_frag(_, _, k), sB_frag(_, _, k), rC_frag);
     tiled_mma.accumulate_ = GMMA::ScaleOut::One;
   }
   warpgroup_fence_operand(rC_frag);
-  warpgroup_fence_operand(const_cast<Tensor0&>(rA_frag));
+  warpgroup_fence_operand(rA_frag);
 }
 
 }  // namespace sm90
