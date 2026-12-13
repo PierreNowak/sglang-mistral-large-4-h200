@@ -1840,6 +1840,12 @@ class Envs:
     # standard dispatcher, and the triton MoE runner; falls back silently
     # otherwise.
     SGLANG_OPT_MOE_QUANT_ONCE = EnvBool(False)
+    # Hopper SM90 (sm_90a) NVFP4 W4A16 persistent XDEC MoE kernel (E_local <= 160).
+    # Auto-gated by SM90 capability and disabled under --enable-deterministic-inference.
+    SGLANG_ENABLE_SM90_XDEC_MOE = EnvBool(True)
+    # Token-count threshold above which SM90 XDEC switches from the decode kernel
+    # to the persistent prefill kernel; 0 selects the shape-based auto threshold.
+    SGLANG_SM90_XDEC_PREFILL_MIN_TOKENS = EnvInt(0)
 
     # ===================================================================
     # DeepGEMM Mega MoE
