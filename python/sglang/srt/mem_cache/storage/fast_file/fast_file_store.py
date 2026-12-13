@@ -133,7 +133,7 @@ class HiCacheFastFile(HiCacheFile):
                 float(setting(extra_config, "metadata_ttl", _DEFAULT_METADATA_TTL_S))
             )
         self.enable_storage_metrics = storage_config.enable_storage_metrics
-        self._is_rank_replicated = storage_config.is_mla_model
+        self._is_rank_replicated = storage_config.is_rank_replicated
         self._tp_size = storage_config.tp_size
         self._vector_io_supported = hasattr(os, "readv") and hasattr(os, "writev")
         self._iov_max = self._get_iov_max() if self._vector_io_supported else 1
@@ -148,11 +148,35 @@ class HiCacheFastFile(HiCacheFile):
         self._prefetch_bandwidth: list[float] = []
         self._backup_bandwidth: list[float] = []
 
+        # Single-owner eviction: for rank-replicated MLA, the selected storage
+        # writer (Rank 0, or one writer per DCP group) owns LRU accounting and
+        # coordinated atomic page-tuple eviction across all peer rank suffixes.
+        # Non-writer MLA ranks skip eviction and never refuse rank-local
+        # sidecar writes, avoiding cross-rank races at min_free_space / max_size.
+        is_storage_owner = (
+            not storage_config.is_rank_replicated or storage_config.is_storage_writer
+        )
+        local_rank_suffix = (
+            self.tp_config_suffix if storage_config.is_rank_replicated else None
+        )
+        rank_suffixes: tuple[str, ...] = ()
+        if storage_config.is_rank_replicated and is_storage_owner:
+            rank_suffixes = tuple(
+                self._format_tp_config_suffix(storage_config, rank)
+                for rank in range(
+                    storage_config.dcp_rank,
+                    storage_config.tp_size,
+                    storage_config.dcp_size,
+                )
+            )
         self._evictor = LRUFileEvictor(
             self.file_path,
             self.config_suffix,
             tp_rank=storage_config.tp_rank,
-            is_mla_model=storage_config.is_mla_model,
+            is_mla_model=storage_config.is_rank_replicated,
+            is_storage_owner=is_storage_owner,
+            local_rank_suffix=local_rank_suffix,
+            rank_suffixes=rank_suffixes,
             extra_config=extra_config,
             on_evict=(
                 self.metadata_cache.remove if self.metadata_cache is not None else None
@@ -253,19 +277,11 @@ class HiCacheFastFile(HiCacheFile):
                 "a partially evicted page only shrinks the usable prefix.",
                 host_pool_name,
             )
-        rank_sharded = host_pool_name == PoolName.MAMBA
-        if not rank_sharded:
-            from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
-
-            rank_sharded = isinstance(host_pool, MHATokenToKVPoolHost)
-        # MLA ranks share one namespace without a TP rank in the key suffix, so
-        # rank-sharded sidecars from different ranks would overwrite each other.
-        if self._is_rank_replicated and self._tp_size > 1 and rank_sharded:
-            raise ValueError(
-                "HiCacheFastFile does not support rank-sharded Mamba or MHA side "
-                "pools with a rank-replicated KV namespace at TP > 1; use a backend "
-                "with rank-aware side-pool keys such as mooncake."
-            )
+        self._record_rank_sharded_pool(host_pool, host_pool_name)
+        pool_name = str(host_pool_name)
+        self._evictor.register_pool(
+            pool_name, rank_sharded=(pool_name in self._rank_sharded_pools)
+        )
 
     def _supports_direct_io(self, host_pool: HostKVCache) -> bool:
         if (

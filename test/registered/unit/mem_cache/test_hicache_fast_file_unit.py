@@ -27,6 +27,9 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransfer,
 )
 from sglang.srt.mem_cache.memory_pool_host import LogicalHostPool
+from sglang.srt.mem_cache.pool_host.dsa import DSAIndexerPoolHost
+from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
+from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 from sglang.srt.mem_cache.storage.fast_file.fast_file_store import HiCacheFastFile
 from sglang.srt.mem_cache.storage.fast_file.lru_file_evictor import (
     LRUFileEvictor,
@@ -76,6 +79,18 @@ class _FakePageFirstPool:
         self.kv_buffer[:, index : index + self.page_size] = data_page.reshape(
             2, self.page_size, self.size_per_token
         )
+
+
+class _FakeMLAPool(_FakePageFirstPool, MLATokenToKVPoolHost):
+    """Lightweight CPU stand-in that satisfies isinstance(..., MLATokenToKVPoolHost)."""
+
+
+class _FakeDSAIndexerPool(_FakePageFirstPool, DSAIndexerPoolHost):
+    """Lightweight CPU stand-in that satisfies isinstance(..., DSAIndexerPoolHost)."""
+
+
+class _FakeMHAPool(_FakePageFirstPool, MHATokenToKVPoolHost):
+    """Lightweight CPU stand-in that satisfies isinstance(..., MHATokenToKVPoolHost)."""
 
 
 def _make_config(
@@ -463,32 +478,36 @@ class TestDirectIO(FastFileTestBase):
             b.batch_get_v1(["a", "b"], torch.tensor([0, 1])), [False, False]
         )
 
-    def test_rank_sharded_sidecars_are_rejected_only_under_replicated_kv(self):
+    def test_rank_sharded_sidecars_register_and_use_rank_keys_under_replicated_kv(self):
+        self.assertTrue(HiCacheFile.rank_keyed_mha_drafts)
+        self.assertTrue(HiCacheFastFile.rank_keyed_mha_drafts)
+
         cases = [
-            (True, 2, PoolName.MAMBA, False, True),
-            (True, 2, PoolName.DRAFT, True, True),
-            (True, 1, PoolName.MAMBA, False, False),
-            (False, 2, PoolName.MAMBA, False, False),
+            (True, 2, PoolName.MAMBA, _FakePageFirstPool, True),
+            (True, 2, PoolName.DRAFT, _FakeMHAPool, True),
+            (True, 2, PoolName.DRAFT_SWA, _FakeMHAPool, True),
+            (True, 2, PoolName.DRAFT, _FakeMLAPool, False),
+            (True, 2, PoolName.INDEXER, _FakeDSAIndexerPool, False),
+            (True, 1, PoolName.MAMBA, _FakePageFirstPool, True),
+            (False, 2, PoolName.MAMBA, _FakePageFirstPool, True),
         ]
-        for is_mla, tp_size, pool_name, mha_draft, expect_error in cases:
-            with self.subTest(is_mla=is_mla, tp_size=tp_size, pool=pool_name):
-                b = self.make_backend(is_mla=is_mla, tp_size=tp_size)
-                mha_patch = (
-                    mock.patch(
-                        "sglang.srt.mem_cache.pool_host.mha.MHATokenToKVPoolHost",
-                        _FakePageFirstPool,
-                    )
-                    if mha_draft
-                    else mock.patch.object(b, "_tp_size", tp_size)
+        for is_mla, tp_size, pool_name, pool_cls, expect_tp_suffix in cases:
+            with self.subTest(
+                is_mla=is_mla,
+                tp_size=tp_size,
+                pool=pool_name,
+                pool_cls=pool_cls.__name__,
+            ):
+                b = self.make_backend(is_mla=is_mla, tp_rank=0, tp_size=tp_size)
+                b.register_mem_host_pool_v2(pool_cls(), pool_name)
+                self.assertIn(pool_name, b.registered_pools)
+                expected_suffix = (
+                    b.tp_config_suffix if expect_tp_suffix else b.config_suffix
                 )
-                with mha_patch:
-                    if expect_error:
-                        with self.assertRaisesRegex(ValueError, "rank-sharded"):
-                            b.register_mem_host_pool_v2(_FakePageFirstPool(), pool_name)
-                        self.assertFalse(hasattr(b, "registered_pools"))
-                    else:
-                        b.register_mem_host_pool_v2(_FakePageFirstPool(), pool_name)
-                        self.assertIn(pool_name, b.registered_pools)
+                self.assertEqual(
+                    b._get_component_key("page", pool_name),
+                    f"page.{pool_name}{expected_suffix}",
+                )
 
     def test_bounded_eviction_with_side_pools_warns_but_registers(self):
         b = self.make_backend(max_size="1Mi")
@@ -758,6 +777,7 @@ class TestMLAOwnerGating(FastFileTestBase):
         self.assertTrue(owner._evictor.enabled)
 
         peer = self.make_backend(max_size="200", is_mla=True, tp_rank=1, tp_size=2)
+        self.assertFalse(peer._evictor.is_storage_owner)
         self.assertFalse(peer._evictor.enabled)
         self.assertFalse(peer.set("a", _t(50)))
         self.assertFalse(peer.exists("a"))
@@ -766,8 +786,662 @@ class TestMLAOwnerGating(FastFileTestBase):
         self.assertTrue(peer.set("a", _t(50)), "an existing page is still accepted")
         self.assertEqual(peer._evictor.snapshot()["entries"], 0)
 
+        # Legacy direct LRUFileEvictor callers without rank_suffixes keep old
+        # rank-0-only ownership behavior.
+        legacy_dir = os.path.join(self.tmpdir, "legacy-evictor")
+        os.makedirs(legacy_dir)
+        legacy_peer = LRUFileEvictor(
+            legacy_dir,
+            "_testmodel",
+            tp_rank=1,
+            is_mla_model=True,
+            extra_config={"max_size": "200", "evict_high_watermark": 1.0},
+        )
+        try:
+            self.assertFalse(legacy_peer.is_storage_owner)
+            self.assertFalse(legacy_peer.enabled)
+            self.assertFalse(legacy_peer.reserve("a_testmodel", 50, key="a"))
+        finally:
+            legacy_peer.close()
+
         sharded = self.make_backend(max_size="200", tp_rank=3, tp_size=4)
         self.assertTrue(sharded._evictor.enabled)
+
+
+class TestMLARankShardedSidecars(FastFileTestBase):
+    def _register_mla_with_sidecars(
+        self, backend: HiCacheFile, *, layout: str = "page_first", size: int = 8
+    ):
+        kv_pool = _FakeMLAPool(size=size, page_size=2)
+        indexer_pool = _FakeDSAIndexerPool(size=size, page_size=2)
+        draft_pool = _FakeMHAPool(size=size, page_size=2)
+        for pool in (kv_pool, indexer_pool, draft_pool):
+            pool.layout = layout
+        backend.register_mem_pool_host(kv_pool)
+        backend.register_mem_host_pool_v2(kv_pool, PoolName.KV)
+        backend.register_mem_host_pool_v2(indexer_pool, PoolName.INDEXER)
+        backend.register_mem_host_pool_v2(draft_pool, PoolName.DRAFT)
+        return kv_pool, indexer_pool, draft_pool
+
+    def test_should_backup_elects_all_ranks_for_mha_draft_only(self):
+        from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+            HybridCacheController,
+        )
+
+        cfg = _make_config(is_mla=True, tp_rank=1, tp_size=4)
+        backend = self.make_backend(is_mla=True, tp_rank=1, tp_size=4, subdir="backup")
+        kv_pool, indexer_pool, draft_pool = self._register_mla_with_sidecars(backend)
+        draft_swa_pool = _FakeMHAPool(size=8, page_size=2)
+        backend.register_mem_host_pool_v2(draft_swa_pool, PoolName.DRAFT_SWA)
+
+        class _Entry:
+            def __init__(self, host_pool):
+                self.host_pool = host_pool
+
+        class _PoolGroup:
+            def __init__(self, entry_map):
+                self.entry_map = entry_map
+
+        cc = HybridCacheController.__new__(HybridCacheController)
+        cc.storage_config = cfg
+        cc.storage_backend_type = "fast_file"
+        cc.storage_backend = backend
+        cc.mem_pool_host = _PoolGroup(
+            {
+                PoolName.KV: _Entry(kv_pool),
+                PoolName.INDEXER: _Entry(indexer_pool),
+                PoolName.DRAFT: _Entry(draft_pool),
+                PoolName.DRAFT_SWA: _Entry(draft_swa_pool),
+            }
+        )
+        self.assertTrue(cc.backup_skip)
+        self.assertFalse(cc.should_backup(PoolTransfer(name=PoolName.KV)))
+        self.assertFalse(cc.should_backup(PoolTransfer(name=PoolName.INDEXER)))
+        self.assertTrue(cc.should_backup(PoolTransfer(name=PoolName.DRAFT)))
+        self.assertTrue(cc.should_backup(PoolTransfer(name=PoolName.DRAFT_SWA)))
+        self.assertTrue(cc.should_backup(PoolTransfer(name=PoolName.MAMBA)))
+
+        # MLA draft pool remains TP0-only.
+        cc.mem_pool_host.entry_map[PoolName.DRAFT] = _Entry(_FakeMLAPool())
+        self.assertFalse(cc.should_backup(PoolTransfer(name=PoolName.DRAFT)))
+
+    def test_shared_kv_indexer_and_distinct_mha_draft_direct_and_staged(self):
+        for layout, expect_direct in (("page_first", True), ("layer_first", False)):
+            with self.subTest(layout=layout):
+                subdir = f"mla_sidecars_{layout}"
+                r0 = self.make_backend(
+                    is_mla=True, tp_rank=0, tp_size=4, read_workers=2, subdir=subdir
+                )
+                r1 = self.make_backend(
+                    is_mla=True, tp_rank=1, tp_size=4, read_workers=2, subdir=subdir
+                )
+                self.assertEqual(r0.file_path, r1.file_path)
+
+                kv0, idx0, dr0 = self._register_mla_with_sidecars(r0, layout=layout)
+                kv1, idx1, dr1 = self._register_mla_with_sidecars(r1, layout=layout)
+                for backend in (r0, r1):
+                    for pool_name in (PoolName.KV, PoolName.INDEXER, PoolName.DRAFT):
+                        self.assertEqual(
+                            backend._pool_direct_io[pool_name], expect_direct
+                        )
+
+                indices = torch.tensor([0, 1, 2, 3])
+                kv0.kv_buffer[:, 0:4] = torch.arange(32, dtype=torch.uint8).reshape(
+                    2, 4, 4
+                )
+                idx0.kv_buffer[:, 0:4] = (
+                    torch.arange(32, dtype=torch.uint8).reshape(2, 4, 4) + 50
+                )
+                dr0.kv_buffer[:, 0:4] = (
+                    torch.arange(32, dtype=torch.uint8).reshape(2, 4, 4) + 100
+                )
+                dr1.kv_buffer[:, 0:4] = (
+                    torch.arange(32, dtype=torch.uint8).reshape(2, 4, 4) + 180
+                )
+                exp_kv = kv0.kv_buffer[:, 0:4].clone()
+                exp_idx = idx0.kv_buffer[:, 0:4].clone()
+                exp_dr0 = dr0.kv_buffer[:, 0:4].clone()
+                exp_dr1 = dr1.kv_buffer[:, 0:4].clone()
+
+                keys = ["p0", "p1"]
+                r0_transfers = [
+                    PoolTransfer(name=PoolName.KV, host_indices=indices, keys=keys),
+                    PoolTransfer(
+                        name=PoolName.INDEXER, host_indices=indices, keys=keys
+                    ),
+                    PoolTransfer(name=PoolName.DRAFT, host_indices=indices, keys=keys),
+                ]
+                r1_draft_only = [
+                    PoolTransfer(name=PoolName.DRAFT, host_indices=indices, keys=keys),
+                ]
+                self.assertEqual(
+                    r0.batch_set_v2(r0_transfers),
+                    {
+                        PoolName.KV: [True, True],
+                        PoolName.INDEXER: [True, True],
+                        PoolName.DRAFT: [True, True],
+                    },
+                )
+                self.assertEqual(
+                    r1.batch_set_v2(r1_draft_only),
+                    {PoolName.DRAFT: [True, True]},
+                )
+
+                # Verify shared vs per-rank filenames on disk.
+                for key in keys:
+                    self.assertTrue(
+                        os.path.exists(r0._page_path(f"{key}{r0.config_suffix}"))
+                    )
+                    self.assertTrue(
+                        os.path.exists(
+                            r0._page_path(f"{key}.indexer{r0.config_suffix}")
+                        )
+                    )
+                    self.assertTrue(
+                        os.path.exists(
+                            r0._page_path(f"{key}.draft{r0.tp_config_suffix}")
+                        )
+                    )
+                    self.assertTrue(
+                        os.path.exists(
+                            r1._page_path(f"{key}.draft{r1.tp_config_suffix}")
+                        )
+                    )
+
+                # Both ranks read back shared KV + INDEXER and distinct DRAFT.
+                for pool in (kv0, idx0, dr0, kv1, idx1, dr1):
+                    pool.kv_buffer.zero_()
+
+                r1_transfers = [
+                    PoolTransfer(name=PoolName.KV, host_indices=indices, keys=keys),
+                    PoolTransfer(
+                        name=PoolName.INDEXER, host_indices=indices, keys=keys
+                    ),
+                    PoolTransfer(name=PoolName.DRAFT, host_indices=indices, keys=keys),
+                ]
+                if expect_direct:
+                    with (
+                        mock.patch.object(
+                            dr1,
+                            "get_dummy_flat_data_page",
+                            side_effect=AssertionError("staging allocation used"),
+                        ),
+                        mock.patch.object(
+                            kv1,
+                            "get_dummy_flat_data_page",
+                            side_effect=AssertionError("staging allocation used"),
+                        ),
+                    ):
+                        self.assertEqual(
+                            r1.batch_get_v2(r1_transfers),
+                            {
+                                PoolName.KV: [True, True],
+                                PoolName.INDEXER: [True, True],
+                                PoolName.DRAFT: [True, True],
+                            },
+                        )
+                else:
+                    self.assertEqual(
+                        r1.batch_get_v2(r1_transfers),
+                        {
+                            PoolName.KV: [True, True],
+                            PoolName.INDEXER: [True, True],
+                            PoolName.DRAFT: [True, True],
+                        },
+                    )
+                self.assertEqual(
+                    r0.batch_get_v2(r0_transfers),
+                    {
+                        PoolName.KV: [True, True],
+                        PoolName.INDEXER: [True, True],
+                        PoolName.DRAFT: [True, True],
+                    },
+                )
+
+                self.assertTrue(torch.equal(kv0.kv_buffer[:, 0:4], exp_kv))
+                self.assertTrue(torch.equal(kv1.kv_buffer[:, 0:4], exp_kv))
+                self.assertTrue(torch.equal(idx0.kv_buffer[:, 0:4], exp_idx))
+                self.assertTrue(torch.equal(idx1.kv_buffer[:, 0:4], exp_idx))
+                self.assertTrue(torch.equal(dr0.kv_buffer[:, 0:4], exp_dr0))
+                self.assertTrue(torch.equal(dr1.kv_buffer[:, 0:4], exp_dr1))
+
+    def test_reference_hicache_file_rank_sharded_mha_draft(self):
+        storage_dir = os.path.join(self.tmpdir, "ref-file-mla-draft")
+        r0 = HiCacheFile(
+            _make_config(is_mla=True, tp_rank=0, tp_size=2), file_path=storage_dir
+        )
+        r1 = HiCacheFile(
+            _make_config(is_mla=True, tp_rank=1, tp_size=2), file_path=storage_dir
+        )
+        kv0, idx0, dr0 = self._register_mla_with_sidecars(r0)
+        kv1, idx1, dr1 = self._register_mla_with_sidecars(r1)
+        indices = torch.tensor([0, 1])
+        kv0.kv_buffer[:, 0:2].fill_(11)
+        idx0.kv_buffer[:, 0:2].fill_(22)
+        dr0.kv_buffer[:, 0:2].fill_(33)
+        dr1.kv_buffer[:, 0:2].fill_(44)
+
+        self.assertEqual(
+            r0.batch_set_v2(
+                [
+                    PoolTransfer(name=PoolName.KV, host_indices=indices, keys=["p0"]),
+                    PoolTransfer(
+                        name=PoolName.INDEXER, host_indices=indices, keys=["p0"]
+                    ),
+                    PoolTransfer(
+                        name=PoolName.DRAFT, host_indices=indices, keys=["p0"]
+                    ),
+                ]
+            ),
+            {PoolName.KV: [True], PoolName.INDEXER: [True], PoolName.DRAFT: [True]},
+        )
+        self.assertEqual(
+            r1.batch_set_v2(
+                [PoolTransfer(name=PoolName.DRAFT, host_indices=indices, keys=["p0"])]
+            ),
+            {PoolName.DRAFT: [True]},
+        )
+
+        for pool in (kv0, idx0, dr0, kv1, idx1, dr1):
+            pool.kv_buffer.zero_()
+        for backend in (r0, r1):
+            self.assertEqual(
+                backend.batch_get_v2(
+                    [
+                        PoolTransfer(
+                            name=PoolName.KV, host_indices=indices, keys=["p0"]
+                        ),
+                        PoolTransfer(
+                            name=PoolName.INDEXER, host_indices=indices, keys=["p0"]
+                        ),
+                        PoolTransfer(
+                            name=PoolName.DRAFT, host_indices=indices, keys=["p0"]
+                        ),
+                    ]
+                ),
+                {PoolName.KV: [True], PoolName.INDEXER: [True], PoolName.DRAFT: [True]},
+            )
+        self.assertTrue(torch.all(kv1.kv_buffer[:, 0:2] == 11))
+        self.assertTrue(torch.all(idx1.kv_buffer[:, 0:2] == 22))
+        self.assertTrue(torch.all(dr0.kv_buffer[:, 0:2] == 33))
+        self.assertTrue(torch.all(dr1.kv_buffer[:, 0:2] == 44))
+
+    def test_batch_exists_v2_detects_missing_rank1_draft_independently(self):
+        subdir = "mla_exists_v2"
+        r0 = self.make_backend(is_mla=True, tp_rank=0, tp_size=2, subdir=subdir)
+        r1 = self.make_backend(is_mla=True, tp_rank=1, tp_size=2, subdir=subdir)
+        kv0, idx0, dr0 = self._register_mla_with_sidecars(r0)
+        _, _, dr1 = self._register_mla_with_sidecars(r1)
+
+        indices = torch.tensor([0, 1, 2, 3])
+        kv0.kv_buffer[:, 0:4].fill_(1)
+        idx0.kv_buffer[:, 0:4].fill_(2)
+        dr0.kv_buffer[:, 0:4].fill_(3)
+        dr1.kv_buffer[:, 0:4].fill_(4)
+
+        keys = ["k0", "k1"]
+        self.assertEqual(
+            r0.batch_set_v2(
+                [
+                    PoolTransfer(name=PoolName.KV, host_indices=indices, keys=keys),
+                    PoolTransfer(
+                        name=PoolName.INDEXER, host_indices=indices, keys=keys
+                    ),
+                    PoolTransfer(name=PoolName.DRAFT, host_indices=indices, keys=keys),
+                ]
+            ),
+            {
+                PoolName.KV: [True, True],
+                PoolName.INDEXER: [True, True],
+                PoolName.DRAFT: [True, True],
+            },
+        )
+
+        probe_transfers = [
+            PoolTransfer(name=PoolName.INDEXER),
+            PoolTransfer(name=PoolName.DRAFT),
+        ]
+        res0 = r0.batch_exists_v2(keys, probe_transfers)
+        self.assertEqual(res0.kv_hit_pages, 2)
+        self.assertEqual(res0.extra_pool_hit_pages[PoolName.DRAFT], 2)
+
+        # Rank 1 has no DRAFT pages yet, even though KV & INDEXER are present.
+        res1_empty = r1.batch_exists_v2(keys, probe_transfers)
+        self.assertEqual(res1_empty.kv_hit_pages, 0)
+        self.assertEqual(res1_empty.extra_pool_hit_pages[PoolName.KV], 2)
+        self.assertEqual(res1_empty.extra_pool_hit_pages[PoolName.INDEXER], 2)
+        self.assertNotIn(PoolName.DRAFT, res1_empty.extra_pool_hit_pages)
+
+        # Rank 1 writes only k0's DRAFT shard.
+        self.assertEqual(
+            r1.batch_set_v2(
+                [
+                    PoolTransfer(
+                        name=PoolName.DRAFT,
+                        host_indices=torch.tensor([0, 1]),
+                        keys=["k0"],
+                    )
+                ]
+            ),
+            {PoolName.DRAFT: [True]},
+        )
+        res1_partial = r1.batch_exists_v2(keys, probe_transfers)
+        self.assertEqual(res1_partial.kv_hit_pages, 1)
+        self.assertEqual(res1_partial.extra_pool_hit_pages[PoolName.DRAFT], 1)
+
+        # Rank 1 writes k1's DRAFT shard -> full hit on both ranks.
+        self.assertEqual(
+            r1.batch_set_v2(
+                [
+                    PoolTransfer(
+                        name=PoolName.DRAFT,
+                        host_indices=torch.tensor([2, 3]),
+                        keys=["k1"],
+                    )
+                ]
+            ),
+            {PoolName.DRAFT: [True]},
+        )
+        res1_full = r1.batch_exists_v2(keys, probe_transfers)
+        self.assertEqual(res1_full.kv_hit_pages, 2)
+        self.assertEqual(res1_full.extra_pool_hit_pages[PoolName.DRAFT], 2)
+
+    def _write_full_tuple(self, backends, pools_by_rank, key: str, slot: int = 0):
+        indices = torch.tensor([slot, slot + 1])
+        r0 = backends[0]
+        kv0, idx0, dr0 = pools_by_rank[0]
+        kv0.kv_buffer[:, slot : slot + 2].fill_(10 + slot)
+        idx0.kv_buffer[:, slot : slot + 2].fill_(20 + slot)
+        dr0.kv_buffer[:, slot : slot + 2].fill_(30 + slot)
+        self.assertEqual(
+            r0.batch_set_v2(
+                [
+                    PoolTransfer(name=PoolName.KV, host_indices=indices, keys=[key]),
+                    PoolTransfer(
+                        name=PoolName.INDEXER, host_indices=indices, keys=[key]
+                    ),
+                    PoolTransfer(name=PoolName.DRAFT, host_indices=indices, keys=[key]),
+                ]
+            ),
+            {PoolName.KV: [True], PoolName.INDEXER: [True], PoolName.DRAFT: [True]},
+        )
+        for rank in range(1, len(backends)):
+            _, _, dr = pools_by_rank[rank]
+            dr.kv_buffer[:, slot : slot + 2].fill_(40 + rank)
+            self.assertEqual(
+                backends[rank].batch_set_v2(
+                    [
+                        PoolTransfer(
+                            name=PoolName.DRAFT, host_indices=indices, keys=[key]
+                        )
+                    ]
+                ),
+                {PoolName.DRAFT: [True]},
+            )
+
+    def _tuple_paths(self, backends, key: str) -> list[str]:
+        r0 = backends[0]
+        paths = [
+            r0._page_path(r0._get_component_key(key)),
+            r0._page_path(r0._get_component_key(key, PoolName.INDEXER)),
+        ]
+        for backend in backends:
+            paths.append(
+                backend._page_path(backend._get_component_key(key, PoolName.DRAFT))
+            )
+        return paths
+
+    def test_rank0_coordinated_tuple_eviction_max_size_and_touch_recency(self):
+        tp_size = 8
+        subdir = "mla_tuple_max_size"
+        # Each page is 16B: full 10-file tuple = 16 (KV) + 16 (IDX) + 8*16 (DRAFT) = 160B.
+        # Cap = 320B holds exactly 2 complete 10-file page tuples.
+        backends = [
+            self.make_backend(
+                max_size="320",
+                min_free="1",
+                is_mla=True,
+                tp_rank=rank,
+                tp_size=tp_size,
+                enable_metadata_cache=True,
+                metadata_ttl=-1.0,
+                subdir=subdir,
+            )
+            for rank in range(tp_size)
+        ]
+        pools_by_rank = [self._register_mla_with_sidecars(b) for b in backends]
+        r0 = backends[0]
+
+        # Single-owner invariant: only Rank 0 has eviction enabled.
+        self.assertTrue(r0._evictor.is_storage_owner)
+        self.assertTrue(r0._evictor.enabled)
+        for rank in range(1, tp_size):
+            self.assertFalse(backends[rank]._evictor.is_storage_owner)
+            self.assertFalse(backends[rank]._evictor.enabled)
+
+        # Write two complete 10-file tuples (p0, p1) -> 20 files, 320B exact cluster footprint.
+        self._write_full_tuple(backends, pools_by_rank, "p0", slot=0)
+        self._write_full_tuple(backends, pools_by_rank, "p1", slot=2)
+        self.assertEqual(len(os.listdir(r0.file_path)), 20)
+        self.assertEqual(r0._evictor.snapshot()["total_bytes"], 320)
+        for rank in range(1, tp_size):
+            self.assertEqual(backends[rank]._evictor.snapshot()["entries"], 0)
+            self.assertEqual(backends[rank]._evictor.snapshot()["total_bytes"], 0)
+
+        # Non-writer MLA ranks never refuse .draft writes even at 0 free space,
+        # while still refusing unowned shared KV writes.
+        with mock.patch.object(
+            backends[1]._evictor, "_fs_stats", return_value=(1000, 0)
+        ):
+            self.assertFalse(backends[1].set("unowned_kv", _t(16)))
+            self.assertTrue(
+                backends[1]._evictor.reserve(
+                    backends[1]._get_component_key("probe", PoolName.DRAFT),
+                    16,
+                    key="probe.draft",
+                )
+            )
+
+        # Touching p0's KV alone must refresh the entire p0 tuple so p1 is oldest.
+        self.assertIsNotNone(r0.get("p0", _t(16)))
+
+        # Writing p2 triggers Rank 0 eviction of p1 -> ALL 10 files of p1 unlinked
+        # atomically, leaving ALL 10 files of p0 and p2 intact (zero torn tuples).
+        self._write_full_tuple(backends, pools_by_rank, "p2", slot=4)
+        self.assertEqual(r0._evictor.snapshot()["total_bytes"], 320)
+        self.assertEqual(len(os.listdir(r0.file_path)), 20)
+        for path in self._tuple_paths(backends, "p1"):
+            self.assertFalse(os.path.exists(path), f"orphaned victim file {path}")
+        for surviving in ("p0", "p2"):
+            for path in self._tuple_paths(backends, surviving):
+                self.assertTrue(os.path.exists(path), f"missing surviving file {path}")
+
+        probe = [
+            PoolTransfer(name=PoolName.INDEXER),
+            PoolTransfer(name=PoolName.DRAFT),
+        ]
+        for backend in backends:
+            res = backend.batch_exists_v2(["p0", "p2"], probe)
+            self.assertEqual(res.kv_hit_pages, 2)
+            self.assertEqual(res.extra_pool_hit_pages[PoolName.DRAFT], 2)
+
+    def test_rank0_coordinated_tuple_eviction_min_free_space(self):
+        tp_size = 8
+        subdir = "mla_tuple_min_free"
+        # Full 10-file tuple = 160B. Set min_free=200B with no max_size cap.
+        backends = [
+            self.make_backend(
+                min_free="200",
+                is_mla=True,
+                tp_rank=rank,
+                tp_size=tp_size,
+                subdir=subdir,
+            )
+            for rank in range(tp_size)
+        ]
+        pools_by_rank = [self._register_mla_with_sidecars(b) for b in backends]
+        r0 = backends[0]
+
+        self._write_full_tuple(backends, pools_by_rank, "p0", slot=0)
+        self._write_full_tuple(backends, pools_by_rank, "p1", slot=2)
+        self.assertEqual(len(os.listdir(r0.file_path)), 20)
+
+        # Simulate a filesystem with 520B capacity (320B usable above min_free=200B,
+        # exact room for 2 full 10-file tuples): with p0 + p1 occupying 320B
+        # (free=200B), writing p2 must evict ALL 10 files of p0 (reclaiming 160B)
+        # so p1 + p2 (320B) fit at min_free=200B, while Ranks 1..7 never probe
+        # _fs_stats or refuse their .draft writes.
+        def dynamic_fs_stats():
+            used = sum(
+                os.path.getsize(os.path.join(r0.file_path, name))
+                for name in os.listdir(r0.file_path)
+                if name.endswith(".bin")
+            )
+            return (520, max(0, 520 - used))
+
+        with (
+            mock.patch.object(r0._evictor, "_fs_stats", side_effect=dynamic_fs_stats),
+            mock.patch.object(
+                backends[1]._evictor,
+                "_fs_stats",
+                side_effect=AssertionError("non-owner rank must not probe statvfs"),
+            ),
+        ):
+            self._write_full_tuple(backends, pools_by_rank, "p2", slot=4)
+
+        for path in self._tuple_paths(backends, "p0"):
+            self.assertFalse(os.path.exists(path), f"orphaned victim file {path}")
+        for surviving in ("p1", "p2"):
+            for path in self._tuple_paths(backends, surviving):
+                self.assertTrue(os.path.exists(path), f"missing surviving file {path}")
+        self.assertEqual(len(os.listdir(r0.file_path)), 20)
+
+    def test_startup_scan_and_clear_storage_across_ranks(self):
+        tp_size = 4
+        subdir = "mla_scan_clear"
+        # 1 KV + 1 IDX + 4 DRAFT = 6 files * 16B = 96B per full tuple.
+        backends = [
+            self.make_backend(
+                is_mla=True,
+                tp_rank=rank,
+                tp_size=tp_size,
+                subdir=subdir,
+            )
+            for rank in range(tp_size)
+        ]
+        pools_by_rank = [self._register_mla_with_sidecars(b) for b in backends]
+        r0 = backends[0]
+
+        self._write_full_tuple(backends, pools_by_rank, "p0", slot=0)
+        # Ensure distinct mtime ordering so p0 is strictly older than p1 on scan.
+        old_page_time = time.time() - 60
+        for path in self._tuple_paths(backends, "p0"):
+            os.utime(path, (old_page_time, old_page_time))
+        self._write_full_tuple(backends, pools_by_rank, "p1", slot=2)
+
+        stale_shared = os.path.join(
+            r0.file_path, f"stale{r0.config_suffix}.bin.tmp.1.2.a"
+        )
+        stale_r0 = os.path.join(
+            r0.file_path, f"stale.draft{r0.tp_config_suffix}.bin.tmp.1.2.b"
+        )
+        stale_r2 = os.path.join(
+            r0.file_path, f"stale.draft{backends[2].tp_config_suffix}.bin.tmp.1.2.c"
+        )
+        old_tmp = time.time() - 7200
+        for path in (stale_shared, stale_r0, stale_r2):
+            with open(path, "wb") as f:
+                f.write(b"tmp")
+            os.utime(path, (old_tmp, old_tmp))
+
+        # Restarted Rank 1 skips eviction and startup temp scan.
+        r1_restarted = self.make_backend(
+            max_size="256",
+            min_free="1",
+            stale_temp_age_s=10,
+            is_mla=True,
+            tp_rank=1,
+            tp_size=tp_size,
+            enable_metadata_cache=True,
+            metadata_ttl=-1.0,
+            subdir=subdir,
+        )
+        self._register_mla_with_sidecars(r1_restarted)
+        self.assertFalse(r1_restarted._evictor.enabled)
+        self.assertEqual(r1_restarted._evictor.snapshot()["entries"], 0)
+        self.assertTrue(os.path.exists(stale_r2))
+
+        # Restarted Rank 0 scans shared + ALL rank suffixes (192B exact) and
+        # removes ALL stale temp files (shared + every rank).
+        r0_restarted = self.make_backend(
+            max_size="256",
+            min_free="1",
+            stale_temp_age_s=10,
+            is_mla=True,
+            tp_rank=0,
+            tp_size=tp_size,
+            enable_metadata_cache=True,
+            metadata_ttl=-1.0,
+            subdir=subdir,
+        )
+        self._register_mla_with_sidecars(r0_restarted)
+        self.assertEqual(r0_restarted._evictor.snapshot()["total_bytes"], 192)
+        for path in (stale_shared, stale_r0, stale_r2):
+            self.assertFalse(os.path.exists(path))
+        self.assertTrue(
+            r0_restarted.metadata_cache.contains(r0_restarted._get_component_key("p0"))
+        )
+        self.assertTrue(
+            r0_restarted.metadata_cache.contains(
+                r0_restarted._get_component_key("p0", PoolName.DRAFT)
+            )
+        )
+        self.assertFalse(
+            r0_restarted.metadata_cache.contains(
+                backends[2]._get_component_key("p0", PoolName.DRAFT)
+            )
+        )
+
+        # Restarted Rank 0 with cap=96B evicts ALL 6 files of oldest tuple p0
+        # during startup, leaving p1's 6 files intact.
+        r0_tight = self.make_backend(
+            max_size="96",
+            is_mla=True,
+            tp_rank=0,
+            tp_size=tp_size,
+            subdir=subdir,
+        )
+        self.assertEqual(r0_tight._evictor.snapshot()["total_bytes"], 96)
+        for path in self._tuple_paths(backends, "p0"):
+            self.assertFalse(os.path.exists(path))
+        for path in self._tuple_paths(backends, "p1"):
+            self.assertTrue(os.path.exists(path))
+
+        # clear() on Rank 1 removes only Rank 1's draft file; Rank 0's clear()
+        # removes shared KV/INDEXER and all remaining rank-sharded draft files.
+        self.assertTrue(r1_restarted.clear())
+        self.assertFalse(
+            os.path.exists(
+                backends[1]._page_path(
+                    backends[1]._get_component_key("p1", PoolName.DRAFT)
+                )
+            )
+        )
+        self.assertTrue(
+            os.path.exists(r0_tight._page_path(r0_tight._get_component_key("p1")))
+        )
+        self.assertTrue(
+            os.path.exists(
+                backends[2]._page_path(
+                    backends[2]._get_component_key("p1", PoolName.DRAFT)
+                )
+            )
+        )
+
+        self.assertTrue(r0_tight.clear())
+        self.assertEqual(r0_tight._evictor.snapshot()["entries"], 0)
+        self.assertEqual(r0_tight._evictor.snapshot()["total_bytes"], 0)
+        self.assertEqual(os.listdir(r0_tight.file_path), [])
 
 
 class TestMetadataCacheIntegration(FastFileTestBase):
