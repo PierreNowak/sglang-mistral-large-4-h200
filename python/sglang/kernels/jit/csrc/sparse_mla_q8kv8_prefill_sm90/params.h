@@ -25,8 +25,21 @@ struct SparseMlaQ8Kv8PrefillParams {
   const uint8_t* __restrict__ q;
   const uint8_t* __restrict__ kv;
   int* __restrict__ indices;
+  const int* __restrict__ ubits;
+  const uint8_t* __restrict__ ubits_u8;
   float* __restrict__ attn_sink;
   int* __restrict__ topk_length;
+
+  // Optional BF16 Q prologue inputs (USE_UNION_G8 only): when q_nope_bf16 != nullptr,
+  // WG0 loads BF16 (q_nope, optional q_rope) and converts BF16->FP8 directly into sQ SMEM,
+  // zero-padding tail tokens >= real_num_tokens (eliminates concat_and_cast_q_fp8_pad).
+  const cutlass::bfloat16_t* __restrict__ q_nope_bf16;
+  const cutlass::bfloat16_t* __restrict__ q_rope_bf16;
+  int real_num_tokens;
+  int64_t stride_q_nope_t;
+  int64_t stride_q_nope_h;
+  int64_t stride_q_rope_t;
+  int64_t stride_q_rope_h;
 
   const float* __restrict__ q_scale_ptr;
   const float* __restrict__ kv_scale_ptr;

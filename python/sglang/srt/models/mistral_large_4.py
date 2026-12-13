@@ -8,6 +8,7 @@ from torch import nn
 from transformers import PretrainedConfig
 
 from sglang.srt.configs.model_config import dsa_kv_source_layers
+from sglang.srt.environ import envs
 from sglang.srt.layers.layernorm import LayerNorm
 from sglang.srt.layers.linear import ColumnParallelLinear, ReplicatedLinear
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -29,7 +30,7 @@ from sglang.srt.models.deepseek_v2 import (
     DeepseekV3ForCausalLM,
 )
 from sglang.srt.models.mistral_large_3 import MistralLarge3ForCausalLM
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
 from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
 from sglang.srt.utils import is_hip
 
@@ -202,9 +203,13 @@ class MistralLarge4AttentionMLA(DeepseekV2AttentionMLA):
             return None
         if not self.should_run_indexer(prev_topk_indices):
             return maybe_capture_indexer_topk(self.layer_id, prev_topk_indices)
+        if self.indexer.should_defer_q_input_norm(forward_batch):
+            q_lora = hidden_states
+        else:
+            q_lora = self.indexer.q_input_norm(hidden_states)
         return self.run_mla_indexer(
             hidden_states,
-            self.indexer.q_input_norm(hidden_states),
+            q_lora,
             positions,
             forward_batch,
         )
@@ -241,6 +246,15 @@ class MistralLarge4Model(DeepseekV2Model):
             )
         self._share_provider_attention()
         self._skip_rope_on_nope_indexers()
+        if (
+            envs.SGLANG_ENABLE_SM90_DSA_FAST_PATH.get()
+            and get_platform().is_sm90
+            and not get_exec().deterministic.enable_deterministic_inference
+        ):
+            for attn in self.local_attention_layers():
+                if attn.indexer is not None:
+                    attn.indexer.tp_split_min_rows = 1024
+                    attn.indexer._defer_q_input_norm = True
 
     def local_attention_layers(self) -> list[MistralLarge4AttentionMLA]:
         return [

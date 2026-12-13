@@ -2654,6 +2654,10 @@ class Envs:
     # "cuda" = the hand-written SM90 WGMMA kernel (bitwise identical to the
     # Triton two_dot variant, 1.16-1.38x faster across GLM/DS shapes).
     SGLANG_OPT_Q8KV8_QPREP_VARIANT = EnvStr("auto")
+    # SM90 DSA fast path: Q8KV8 V3 union-8 prefill, BF16-KV union-4 verify (BS>=32),
+    # TP-sharded indexer with direct P2P NVLink AllGatherV, and hoisted FA3 metadata.
+    # Auto-gated by SM90 capability and disabled under --enable-deterministic-inference.
+    SGLANG_ENABLE_SM90_DSA_FAST_PATH = EnvBool(True)
 
     # ===================================================================
     # Muse Spark
